@@ -12,7 +12,11 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn serve(l: TcpListener) {
     for c in l.incoming() {
         let Ok(c) = c else { std::thread::sleep(Duration::from_millis(200)); continue };
-        if ACTIVE.load(Ordering::SeqCst) >= 128 { continue }
+        if ACTIVE.load(Ordering::SeqCst) >= 128 {
+            let mut c = c;
+            let _ = send(&mut c, "503 Service Unavailable", "text/plain", b"busy", false);
+            continue;
+        }
         ACTIVE.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             struct G;
@@ -59,8 +63,10 @@ impl Read for Body<'_> {
     }
 }
 
-fn send(w: &mut TcpStream, status: &str, ctype: &str, body: &[u8], keep: bool) -> std::io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: {}\r\n\r\n",
+fn send(w: &mut TcpStream, status: &str, ctype: &str, body: &[u8], keep: bool) -> std::io::Result<()> { send_with(w, status, ctype, "", body, keep) }
+
+fn send_with(w: &mut TcpStream, status: &str, ctype: &str, extra: &str, body: &[u8], keep: bool) -> std::io::Result<()> {
+    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: {}\r\n{extra}\r\n",
         body.len(), if keep { "keep-alive" } else { "close" });
     let mut out = head.into_bytes();
     out.extend_from_slice(body);
@@ -138,6 +144,8 @@ fn connection(c: TcpStream) -> std::io::Result<()> {
         r.get_ref().set_read_timeout(Some(Duration::from_secs(120)))?;
         let mut body = Body { r: &mut r, left: if chunked { 0 } else { len }, chunked, done: false };
         let file = req.query.split('&').find_map(|kv| kv.strip_prefix("path=")).map(|p| sys::expand(&unpct(p)));
+        let agent = req.query.split('&').find_map(|kv| kv.strip_prefix("agent=")).map(unpct).or_else(|| req.h("x-agent").map(String::from));
+        crate::agents::enter(agent.as_deref(), req.h("mcp-session-id"));
         match (route, req.method.as_str()) {
             ("mcp", "POST") => {
                 let mut b = Vec::new();
@@ -151,6 +159,10 @@ fn connection(c: TcpStream) -> std::io::Result<()> {
                         else { send(&mut w, "200 OK", "application/json", J::Arr(out).dump().as_bytes(), keep)? }
                     }
                     Some(m) => match rpc(&m, &who) {
+                        Some(out) if m.str("method") == Some("initialize") && req.h("mcp-session-id").is_none() => {
+                            let sid = format!("Mcp-Session-Id: {}\r\n", sys::new_token());
+                            send_with(&mut w, "200 OK", "application/json", &sid, out.dump().as_bytes(), keep)?
+                        }
                         Some(out) => send(&mut w, "200 OK", "application/json", out.dump().as_bytes(), keep)?,
                         None => send(&mut w, "202 Accepted", "application/json", b"", keep)?,
                     },
@@ -210,7 +222,7 @@ fn rpc(m: &J, who: &str) -> Option<J> {
             "instructions" => format!("Remote shell and files on a {} {} device. Ask the user before destructive or irreversible actions, especially flashing or writing partitions.", std::env::consts::OS, std::env::consts::ARCH),
         },
         "ping" => obj! {},
-        "tools/list" => obj! {"tools" => tools::list()},
+        "tools/list" => obj! {"tools" => tools::all()},
         "tools/call" => tools::call(params.str("name").unwrap_or(""), params.get("arguments").unwrap_or(&J::Obj(vec![])), who),
         "resources/list" => obj! {"resources" => Vec::<J>::new()},
         "prompts/list" => obj! {"prompts" => Vec::<J>::new()},

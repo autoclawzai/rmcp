@@ -14,6 +14,7 @@ pub struct Session {
     pub pid: u32,
     pub cmd: String,
     pub pty: bool,
+    pub owner: String,
     pub started: u64,
     pub st: Mutex<State>,
     cv: Condvar,
@@ -75,7 +76,8 @@ pub fn shell_command(command: &str, shell: &str) -> Command {
     let mut c = Command::new(shell);
     let base = shell.to_ascii_lowercase();
     if base.contains("powershell") || base.contains("pwsh") {
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        let pre = "try{$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{}\n";
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{pre}{command}")]);
     } else if cfg!(windows) && base.ends_with("cmd") || base.ends_with("cmd.exe") {
         c.args(["/S", "/C", command]);
     } else {
@@ -101,8 +103,8 @@ pub fn spawn(command: &str, shell: &str, cwd: Option<&str>, pty: bool, root: boo
         shell_command(command, shell)
     };
     match cwd {
-        Some(d) => { cmd.current_dir(sys::expand(d)); }
-        None => { cmd.current_dir(sys::home()); }
+        Some(d) => { cmd.current_dir(crate::agents::path(d)); }
+        None => { cmd.current_dir(crate::agents::cwd()); }
     }
     let want_pty = pty && cfg!(any(target_os = "linux", target_os = "android"));
     let mut master: Option<std::fs::File> = None;
@@ -138,6 +140,7 @@ pub fn spawn(command: &str, shell: &str, cwd: Option<&str>, pty: bool, root: boo
         pid: child.id(),
         cmd: command.to_string(),
         pty: want_pty,
+        owner: crate::agents::current(),
         started: sys::now(),
         st: Mutex::new(State { out: Vec::new(), read: 0, exit: None, last: Instant::now() }),
         cv: Condvar::new(),
@@ -205,6 +208,7 @@ impl Session {
     pub fn close_stdin(&self) {
         if self.pty { let _ = self.input("\u{4}"); } else { *self.stdin.lock().unwrap() = None; }
     }
+    pub fn running(&self) -> bool { self.st.lock().unwrap().exit.is_none() }
     pub fn len(&self) -> usize { self.st.lock().unwrap().out.len() }
     pub fn status(&self) -> String {
         match self.st.lock().unwrap().exit {

@@ -239,3 +239,49 @@ pub fn sha256(mut r: impl std::io::Read) -> std::io::Result<String> {
     tail.chunks(64).for_each(&mut block);
     Ok(h.iter().map(|x| format!("{x:08x}")).collect())
 }
+
+/// Run a command with a deadline; returns (success, stdout + stderr, capped at 4 MiB).
+pub fn run_cmd(c: std::process::Command, limit: std::time::Duration) -> Result<(bool, String), String> { run_input(c, "", limit) }
+
+pub fn run_timeout(bin: &str, args: &[&str], secs: u64) -> Result<(bool, String), String> {
+    let mut c = std::process::Command::new(bin);
+    c.args(args);
+    run_cmd(c, std::time::Duration::from_secs(secs))
+}
+
+pub fn run_input(mut c: std::process::Command, input: &str, limit: std::time::Duration) -> Result<(bool, String), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{mpsc, Arc};
+    c.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    { use std::os::unix::process::CommandExt; c.process_group(0); }
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut i) = child.stdin.take() { let _ = i.write_all(input.as_bytes()); }
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [child.stdout.take().map(|x| Box::new(x) as _), child.stderr.take().map(|x| Box::new(x) as _)];
+    for p in pipes.into_iter().flatten() {
+        let (buf, tx) = (buf.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let mut p: Box<dyn Read + Send> = p;
+            let mut t = [0u8; 8192];
+            while let Ok(n) = p.read(&mut t) {
+                if n == 0 { break }
+                let mut b = buf.lock().unwrap();
+                if b.len() < 4 << 20 { b.extend_from_slice(&t[..n]) }
+            }
+            let _ = tx.send(());
+        });
+    }
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Ok(Some(s)) = child.try_wait() { break Some(s) }
+        if start.elapsed() > limit { kill_tree(child.id(), true); let _ = child.kill(); let _ = child.wait(); break None }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    for _ in 0..2 { if rx.recv_timeout(std::time::Duration::from_millis(500)).is_err() { break } }
+    let mut out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    if status.is_none() { out.push_str("\n[timed out]") }
+    Ok((status.map(|s| s.success()).unwrap_or(false), out))
+}

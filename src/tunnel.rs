@@ -15,7 +15,9 @@ pub struct Cfg {
     pub cloudflare: bool,
     pub pinggy: bool,
     pub funnel: bool,
-    pub funnel_port: u16,
+    pub funnel_port: Option<u16>,
+    pub localhostrun: bool,
+    pub cloudflared: Option<String>,
     pub cf_token: Option<String>,
     pub cf_url: Option<String>,
     pub pinggy_token: Option<String>,
@@ -50,6 +52,7 @@ fn find_url(name: &str, line: &str) -> Option<String> {
         let host: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.').collect();
         let good = match name {
             "cloudflare" => host.ends_with(".trycloudflare.com") && host != "api.trycloudflare.com",
+            "localhostrun" => host.ends_with(".lhr.life") || host.ends_with(".lhr.rocks"),
             _ => (host.contains("pinggy") && host.matches('.').count() >= 2 && !host.starts_with("dashboard.") && !host.starts_with("www.")) || host.ends_with(".pinggy.link"),
         };
         if good { return Some(format!("https://{host}")) }
@@ -58,29 +61,83 @@ fn find_url(name: &str, line: &str) -> Option<String> {
     None
 }
 
-fn command(name: &str, c: &Cfg) -> Option<Command> {
+pub fn find_cloudflared() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    if let Some(p) = std::env::var_os("RMCP_CLOUDFLARED").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p) }
+    sys::which("cloudflared").or_else(|| {
+        let mut v = vec![sys::dir().join("bin").join(exe)];
+        for k in ["ProgramFiles", "ProgramFiles(x86)"] { if let Some(d) = std::env::var_os(k) { v.push(PathBuf::from(d).join("cloudflared").join(exe)) } }
+        if let Some(d) = std::env::var_os("LOCALAPPDATA") { v.push(PathBuf::from(d).join("Microsoft\\WinGet\\Links").join(exe)) }
+        v.extend(["/usr/local/bin/cloudflared", "/opt/homebrew/bin/cloudflared"].map(PathBuf::from));
+        v.into_iter().find(|p| p.is_file())
+    })
+}
+
+/// Fetch the official release from Cloudflare's GitHub when the user asked for this tunnel and it is missing.
+fn download_cloudflared() -> Result<PathBuf, String> {
+    let arm = cfg!(target_arch = "aarch64");
+    let asset = if cfg!(windows) { "cloudflared-windows-amd64.exe" } // also runs on Windows on ARM
+        else if cfg!(target_os = "linux") { if arm { "cloudflared-linux-arm64" } else { "cloudflared-linux-amd64" } }
+        else { return Err("install cloudflared manually (Termux: pkg install cloudflared, macOS: brew install cloudflared)".into()) };
+    let dir = sys::dir().join("bin");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" });
+    let tmp = dest.with_extension("part");
+    let url = format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}");
+    sys::log(&format!("cloudflare: downloading {url}"));
+    let (ok, out) = sys::run_timeout("curl", &["-fsSL", "--proto", "=https", "--connect-timeout", "20", "-o", &tmp.display().to_string(), &url], 600)?;
+    if !ok { return Err(format!("download failed: {}", out.trim())) }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?; }
+    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+fn command(name: &str, c: &Cfg, metrics: u16, http2: bool) -> Result<Command, String> {
     let local = format!("127.0.0.1:{}", c.port);
     if name == "cloudflare" {
-        let mut cmd = Command::new(sys::which("cloudflared")?);
-        cmd.args(["tunnel", "--no-autoupdate"]);
+        let bin = match c.cloudflared.as_ref().map(PathBuf::from).filter(|p| p.is_file()).or_else(find_cloudflared) { Some(b) => b, None => download_cloudflared()? };
+        let mut cmd = Command::new(bin);
+        cmd.args(["tunnel", "--no-autoupdate", "--metrics", &format!("127.0.0.1:{metrics}")]);
+        if http2 { cmd.args(["--protocol", "http2"]); }
         match &c.cf_token {
             Some(t) => { cmd.arg("run").env("TUNNEL_TOKEN", t); }
             None => { cmd.args(["--url", &format!("http://{local}")]); }
         }
-        Some(cmd)
-    } else {
-        let mut cmd = Command::new(sys::which("ssh")?);
-        let known = sys::dir().join("known_hosts");
-        cmd.args(["-p", "443", "-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=20",
-            "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=20"]);
-        cmd.arg("-o").arg(format!("UserKnownHostsFile={}", known.display()));
-        cmd.arg(format!("-R0:{local}"));
-        cmd.arg(match &c.pinggy_token { Some(t) => format!("{t}@pro.pinggy.io"), None => "a.pinggy.io".into() });
-        Some(cmd)
+        return Ok(cmd);
     }
+    let mut cmd = Command::new(sys::which("ssh").ok_or("ssh client not found")?);
+    let known = sys::dir().join("known_hosts");
+    cmd.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=20",
+        "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=20"]);
+    cmd.arg("-o").arg(format!("UserKnownHostsFile=\"{}\"", known.display()));
+    if name == "localhostrun" {
+        cmd.args([format!("-R80:{local}"), "nokey@localhost.run".into()]);
+    } else {
+        cmd.args(["-p", "443"]).arg(format!("-R0:{local}"));
+        cmd.arg(match &c.pinggy_token { Some(t) => format!("{t}@pro.pinggy.io"), None => "a.pinggy.io".into() });
+    }
+    Ok(cmd)
 }
 
-fn online() -> bool {
+/// Restart tunnel processes as soon as the network comes back instead of waiting for their timeouts.
+fn watch_network() {
+    std::thread::spawn(|| {
+        let mut down = 0u32;
+        while !STOPPING.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(10));
+            if !online() {
+                if down == 1 { sys::log("network: connection lost") }
+                down += 1;
+            } else {
+                if down >= 2 { sys::log("network: connection back, restarting tunnels"); restart(); }
+                down = 0;
+            }
+        }
+    });
+}
+
+pub fn online() -> bool {
     ["1.1.1.1:443", "8.8.8.8:443"].iter().any(|a| a.to_socket_addrs().ok().and_then(|mut i| i.next())
         .map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).is_ok()).unwrap_or(false))
 }
@@ -114,6 +171,8 @@ pub fn start(cfg: Cfg) {
     let mut names = Vec::new();
     if cfg.cloudflare { names.push("cloudflare") }
     if cfg.pinggy { names.push("pinggy") }
+    if cfg.localhostrun { names.push("localhostrun") }
+    if !names.is_empty() || cfg.funnel { watch_network() }
     for name in names {
         // named tunnels / pro have a fixed hostname you configure yourself
         let fixed = if name == "cloudflare" && cfg.cf_token.is_some() { cfg.cf_url.clone() } else { None };
@@ -121,11 +180,17 @@ pub fn start(cfg: Cfg) {
         let cfg = cfg.clone();
         std::thread::spawn(move || {
             let mut backoff = 2;
+            let mut never_ready = 0;
             while !STOPPING.load(Ordering::SeqCst) {
-                let Some(mut cmd) = command(name, &cfg) else {
-                    sys::log(&format!("{name}: binary not found in PATH, retry in 60s"));
-                    std::thread::sleep(Duration::from_secs(60));
-                    continue;
+                let metrics = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0);
+                // networks that drop QUIC (UDP 7844) work over http2
+                let mut cmd = match command(name, &cfg, metrics, never_ready >= 2) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        sys::log(&format!("{name}: {e}; retry in 60s"));
+                        for _ in 0..60 { if STOPPING.load(Ordering::SeqCst) { return } std::thread::sleep(Duration::from_secs(1)); }
+                        continue;
+                    }
                 };
                 cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
                 let started = Instant::now();
@@ -135,19 +200,28 @@ pub fn start(cfg: Cfg) {
                         sys::log(&format!("{name} started pid {}", child.id()));
                         watch_output(name, child.stdout.take().unwrap(), cfg.clone());
                         watch_output(name, child.stderr.take().unwrap(), cfg.clone());
-                        let (mut fails, mut checked) = (0, Instant::now());
+                        let (mut fails, mut checked, mut ready) = (0, Instant::now(), false);
                         while let Ok(None) = child.try_wait() {
                             std::thread::sleep(Duration::from_secs(1));
                             if STOPPING.load(Ordering::SeqCst) { let _ = child.kill(); }
-                            if checked.elapsed() < Duration::from_secs(45) { continue }
+                            if checked.elapsed() < Duration::from_secs(30) { continue }
                             checked = Instant::now();
                             let url = TUNS.lock().unwrap().iter().find(|t| t.name == name).and_then(|t| t.url.clone());
                             // only restart for a dead URL while the internet itself works
-                            let bad = match url { Some(u) => healthy(&u) == Some(false), None => started.elapsed() > Duration::from_secs(90) };
+                            // cloudflared reports its own edge connections; a public DNS lookup of a brand-new
+                            // trycloudflare name often fails for minutes and caused needless restarts
+                            let bad = if name == "cloudflare" {
+                                let ok = crate::net::probe(metrics, "/ready", 5);
+                                ready |= ok;
+                                !ok && started.elapsed() > Duration::from_secs(60)
+                            } else {
+                                match url { Some(u) => healthy(&u) == Some(false) && started.elapsed() > Duration::from_secs(120), None => started.elapsed() > Duration::from_secs(90) }
+                            };
                             fails = if bad && online() { fails + 1 } else { 0 };
                             if fails >= 4 { sys::log(&format!("{name}: unhealthy, restarting")); let _ = child.kill(); }
                         }
                         let st = child.wait().map(|s| s.to_string()).unwrap_or_default();
+                        never_ready = if ready { 0 } else { never_ready + 1 };
                         sys::log(&format!("{name} exited: {st}"));
                     }
                     Err(x) => sys::log(&format!("{name}: spawn failed: {x}")),
@@ -175,7 +249,7 @@ fn on_url(cfg: &Cfg, name: &str, url: &str) {
 
 static FUNNEL: Mutex<()> = Mutex::new(());
 
-fn tailscale_bin() -> Option<PathBuf> {
+pub fn tailscale_bin() -> Option<PathBuf> {
     sys::which("tailscale").or_else(|| {
         ["C:\\Program Files\\Tailscale\\tailscale.exe", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
             .iter().map(PathBuf::from).find(|p| p.is_file())
@@ -255,12 +329,16 @@ fn funnel_url(port: u16) -> Result<String, String> {
     Ok(if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") })
 }
 
+fn holder(by: &str) -> String {
+    by.split("127.0.0.1:").nth(1).and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()).map(crate::net::describe).unwrap_or_default()
+}
+
 fn funnel_apply(port: u16, local: u16) -> Result<String, String> {
     let _g = FUNNEL.lock().unwrap_or_else(|e| e.into_inner());
     if STOPPING.load(Ordering::SeqCst) { return Err("stopping".into()) }
     let state = port_state(&tailscale(&["serve", "status", "--json"])?, port, local);
     if let Port::Taken(by) = &state {
-        return Err(format!("port {port} already serves {by}; not touching it, pick another with --funnel-port (443, 8443, 10000)"));
+        return Err(format!("port {port} already serves {by}; not touching it.\n{}\n  to free the funnel port: tailscale funnel --https={port} off", holder(by)));
     }
     if state != (Port::Ours { public: true }) {
         // remember it first, so `stop` can clean up even if we are killed right after
@@ -292,8 +370,20 @@ fn start_funnel(cfg: Cfg) {
     TUNS.lock().unwrap().push(Tun { name: "funnel", url: None, pid: 0, up_since: 0, restarts: 0 });
     std::thread::spawn(move || {
         let mut last_err = String::new();
+        let mut last_skip = String::new();
         while !STOPPING.load(Ordering::SeqCst) {
-            let wait = match funnel_apply(cfg.funnel_port, cfg.port) {
+            let ports = match cfg.funnel_port { Some(p) => vec![p], None => vec![443, 8443, 10000] };
+            let mut result = Err(String::new());
+            let mut skipped = String::new();
+            for p in ports {
+                result = funnel_apply(p, cfg.port);
+                match &result {
+                    Err(e) if e.contains("already serves") => skipped.push_str(&format!("WARNING: funnel {e}\n")),
+                    _ => break,
+                }
+            }
+            if !skipped.is_empty() && skipped != last_skip { sys::log(skipped.trim_end()); sys::append("warnings", skipped.trim_end()); last_skip = skipped; }
+            let wait = match result {
                 Ok(url) => {
                     last_err.clear();
                     let changed = TUNS.lock().unwrap().iter().any(|t| t.name == "funnel" && t.url.as_deref() != Some(&url));

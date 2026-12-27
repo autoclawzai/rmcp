@@ -33,7 +33,7 @@ check("no token rejected", http("/mcp", b"{}")[0] == 404)
 check("initialize", rpc("initialize", {"protocolVersion": "2025-06-18"})["serverInfo"]["name"] == "rmcp")
 check("notification 202", http("/mcp/" + tok(), b'{"jsonrpc":"2.0","method":"notifications/initialized"}')[0] == 202)
 names = [x["name"] for x in rpc("tools/list")["tools"]]
-check("tools/list", len(names) == 33, len(names))
+check("tools/list", len(names) == 50, len(names))
 t("start_process", "hello-42", command="echo hello-$((40+2))")
 t("start_process", "exit 3", "exit code", command="exit 3")
 o = t("start_process", "running", "background", command="sleep 3; echo late", timeout_ms=300)

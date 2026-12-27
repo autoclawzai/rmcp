@@ -1,6 +1,6 @@
 // MCP tool definitions and implementations
 use crate::json::J;
-use crate::{obj, proc, sys, tunnel};
+use crate::{agents, autostart, info, modules, net, obj, privs, proc, sshtun, sys, tunnel};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -44,7 +44,31 @@ const TOOLS: &[(&str, &str, &str)] = &[
     ("server_status", "Uptime, tunnels and public URLs.", ""),
     ("rotate_token", "Replace the access token. The current URL stops working immediately; returns the new ones.", "confirm:b!"),
     ("restart_tunnels", "Restart tunnel processes (quick tunnel URLs change).", "confirm:b!"),
+    ("system_info", "Deep system inventory. sections: comma list or 'all'; empty = summary. See the error text for names.", "sections:s"),
+    ("port_info", "Who is listening on a TCP port and the command that would stop it.", "port:n!"),
+    ("doctor", "Check rmcp prerequisites and show fixes.", ""),
+    ("privilege_status", "Is the server admin/root, and can elevated commands run right now.", ""),
+    ("run_elevated", "Run a command as admin/root. Needs an elevated server, passwordless sudo, or the person running `rmcp elevate` on the machine.", "command:s! cwd:s timeout_ms:n"),
+    ("agent_list", "Agents (workspaces) known to this server.", ""),
+    ("agent_resume", "Attach to an earlier agent workspace: its processes, cwd, notes and history.", "name:s!"),
+    ("agent_note", "Save a note in your workspace so a later session can resume.", "text:s!"),
+    ("set_cwd", "Set your own working directory (other agents are unaffected).", "path:s!"),
+    ("ssh_tunnel_start", "SSH tunnel with auto-reconnect (key auth only). kind local|remote|dynamic; forward like 8080:localhost:80 or 1080.", "host:s! forward:s! kind:s name:s ssh_port:n key:s"),
+    ("ssh_tunnel_list", "List SSH tunnels.", ""),
+    ("ssh_tunnel_stop", "Stop an SSH tunnel.", "name:s!"),
+    ("module_list", "Other MCP servers plugged into this one.", ""),
+    ("module_examples", "What modules are and example setups.", ""),
+    ("module_add", "Add an MCP server as a module: command (argv array) or url.", "name:s! command:a url:s"),
+    ("module_remove", "Remove a module.", "name:s!"),
+    ("autostart_status", "Whether rmcp starts on boot/login.", ""),
 ];
+
+/// Own tools plus those of every configured module.
+pub fn all() -> J {
+    let J::Arr(mut v) = list() else { return list() };
+    v.extend(modules::tools());
+    J::Arr(v)
+}
 
 pub fn list() -> J {
     J::Arr(TOOLS.iter().map(|(n, d, p)| {
@@ -68,7 +92,7 @@ static STATS: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
 pub fn call(name: &str, a: &J, who: &str) -> J {
     let t = std::time::Instant::now();
     CALLS.fetch_add(1, Ordering::Relaxed);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(name, a)))
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| modules::call(name, a).unwrap_or_else(|| run(name, a))))
         .unwrap_or_else(|_| Err("internal error (panic)".into()));
     let ok = res.is_ok();
     {
@@ -79,7 +103,7 @@ pub fn call(name: &str, a: &J, who: &str) -> J {
     }
     let mut args = a.dump();
     if args.len() > 400 { let mut i = 400; while !args.is_char_boundary(i) { i -= 1 } args.truncate(i); args.push('…') }
-    let line = obj! {"time" => sys::iso(sys::now()), "tool" => name, "ok" => ok, "ms" => t.elapsed().as_millis() as u64, "from" => who, "args" => args};
+    let line = obj! {"time" => sys::iso(sys::now()), "tool" => name, "agent" => agents::current(), "ok" => ok, "ms" => t.elapsed().as_millis() as u64, "from" => who, "args" => args};
     sys::append("calls.jsonl", &line.dump());
     let (content, err) = match res {
         Ok(c) => (c, false),
@@ -90,11 +114,16 @@ pub fn call(name: &str, a: &J, who: &str) -> J {
 
 fn text(s: impl Into<String>) -> Result<Vec<J>, String> { Ok(vec![obj! {"type" => "text", "text" => s.into()}]) }
 fn need<'a>(a: &'a J, k: &str) -> Result<&'a str, String> { a.str(k).ok_or_else(|| format!("missing argument: {k}")) }
-fn path(a: &J, k: &str) -> Result<PathBuf, String> { need(a, k).map(sys::expand) }
+fn path(a: &J, k: &str) -> Result<PathBuf, String> { need(a, k).map(agents::path) }
+/// serializes writers so two agents cannot interleave inside one edit
+static FILES: Mutex<()> = Mutex::new(());
+fn lock_files() -> std::sync::MutexGuard<'static, ()> { FILES.lock().unwrap_or_else(|e| e.into_inner()) }
 fn e(x: std::io::Error) -> String { x.to_string() }
 fn session(a: &J) -> Result<Arc<proc::Session>, String> {
     let pid = a.num("pid").ok_or("missing pid")? as u32;
-    proc::get(pid).ok_or_else(|| format!("no session with pid {pid}"))
+    let s = proc::get(pid).ok_or_else(|| format!("no session with pid {pid}"))?;
+    if s.owner != agents::current() { return Err(format!("pid {pid} belongs to agent '{}'; call agent_resume with that name if it is yours", s.owner)) }
+    Ok(s)
 }
 fn report(s: &proc::Session, offset: i64, length: usize) -> Result<Vec<J>, String> {
     let out = s.output(offset, length);
@@ -107,6 +136,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
         "start_process" => {
             let shell = a.str("shell").map(String::from).unwrap_or_else(sys::default_shell);
             let s = proc::spawn(need(a, "command")?, &shell, a.str("cwd"), a.flag("pty"), a.flag("root"))?;
+            agents::record(&s.cmd, s.pid);
             s.wait(ms, 0);
             report(&s, 0, 1000)
         }
@@ -136,7 +166,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             s.wait(2000, usize::MAX);
             text(format!("pid {} {}", s.pid, s.status()))
         }
-        "list_sessions" => text(proc::all().iter().map(|s| format!("pid {} | {} | pty={} | since {} | {}", s.pid, s.status(), s.pty, sys::iso(s.started), s.cmd)).collect::<Vec<_>>().join("\n")),
+        "list_sessions" => text(proc::all().iter().filter(|s| s.owner == agents::current()).map(|s| format!("pid {} | {} | pty={} | since {} | {}", s.pid, s.status(), s.pty, sys::iso(s.started), s.cmd)).collect::<Vec<_>>().join("\n")),
         "list_processes" => {
             let o = if cfg!(windows) { Command::new("tasklist").output() } else { Command::new("ps").args(["-A", "-o", "pid,ppid,user,rss,args"]).output() };
             let o = o.map_err(e)?;
@@ -154,13 +184,14 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             let mut out = String::new();
             for p in v {
                 if let J::Str(p) = p {
-                    let body = read_limited(&sys::expand(p), 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|x| x);
+                    let body = read_limited(&agents::path(p), 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|x| x);
                     out.push_str(&format!("===== {p} =====\n{body}\n"));
                 }
             }
             text(out)
         }
         "write_file" => {
+            let _g = lock_files();
             let p = path(a, "path")?;
             let c = need(a, "content")?;
             let data = if a.str("encoding") == Some("base64") { sys::unb64(c).ok_or("bad base64")? } else { c.as_bytes().to_vec() };
@@ -170,6 +201,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             text(format!("wrote {} bytes to {}", data.len(), p.display()))
         }
         "edit_block" => {
+            let _g = lock_files();
             let p = path(a, "file_path")?;
             let (old, new) = (need(a, "old_string")?, need(a, "new_string")?);
             let s = fs::read_to_string(&p).map_err(e)?;
@@ -224,7 +256,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             text(format!("{} results, {}\n{body}", r.len(), if s.done.load(Ordering::SeqCst) { "done" } else { "searching" }))
         }
         "stop_search" => { search(need(a, "sessionId")?)?.stop.store(true, Ordering::SeqCst); text("stopped") }
-        "list_searches" => text(SEARCHES.lock().unwrap().iter().map(|(k, s)| format!("{k}: {} results, done={}", s.results.lock().unwrap().len(), s.done.load(Ordering::SeqCst))).collect::<Vec<_>>().join("\n")),
+        "list_searches" => text(SEARCHES.lock().unwrap().iter().filter(|(_, s)| s.owner == agents::current()).map(|(k, s)| format!("{k}: {} results, done={}", s.results.lock().unwrap().len(), s.done.load(Ordering::SeqCst))).collect::<Vec<_>>().join("\n")),
         "get_transfer_links" => {
             let p = path(a, "path")?.display().to_string();
             let q: String = p.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -259,7 +291,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
                 .args(if cfg!(target_os = "android") { &["ro.product.model"][..] } else { &[] })
                 .output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-            text(obj! {"host" => host, "user" => user, "home" => sys::home().display().to_string(), "os" => std::env::consts::OS, "arch" => std::env::consts::ARCH}.dump())
+            text(obj! {"host" => host, "user" => user, "home" => sys::home().display().to_string(), "agent" => agents::current(), "admin" => privs::is_admin(), "notice" => privs::notice(), "os" => std::env::consts::OS, "arch" => std::env::consts::ARCH}.dump())
         }
         "get_usage_stats" => {
             let s = STATS.lock().unwrap();
@@ -292,6 +324,31 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(2)); tunnel::restart(); });
             text("tunnels restart in 2s")
         }
+        "system_info" => text(info::collect(a.str("sections").unwrap_or(""))),
+        "port_info" => text(net::describe(a.num("port").filter(|p| *p >= 1.0 && *p <= 65535.0).ok_or("port 1-65535")? as u16)),
+        "doctor" => text(info::doctor()),
+        "privilege_status" => text(privs::status().dump()),
+        "run_elevated" => {
+            let cwd = a.str("cwd").map(agents::path).unwrap_or_else(agents::cwd).display().to_string();
+            let cmd = need(a, "command")?;
+            agents::record(&format!("[elevated] {cmd}"), 0);
+            text(privs::run_elevated(cmd, &cwd, a.num("timeout_ms").unwrap_or(30000.0) as u64)?)
+        }
+        "agent_list" => text(agents::list()),
+        "agent_resume" => text(agents::resume(need(a, "name")?)?.dump()),
+        "agent_note" => { agents::note(need(a, "text")?); text("saved") }
+        "set_cwd" => text(agents::set_cwd(need(a, "path")?)?),
+        "ssh_tunnel_start" => text(sshtun::start(a)?),
+        "ssh_tunnel_list" => text(sshtun::list()),
+        "ssh_tunnel_stop" => text(sshtun::stop(need(a, "name")?)?),
+        "module_list" => text(modules::list()),
+        "module_examples" => text(modules::EXAMPLES),
+        "module_add" => {
+            let cmd: Vec<String> = match a.get("command") { Some(J::Arr(v)) => v.iter().filter_map(|x| if let J::Str(s) = x { Some(s.clone()) } else { None }).collect(), _ => Vec::new() };
+            text(modules::add(need(a, "name")?, &cmd, a.str("url"))?)
+        }
+        "module_remove" => text(modules::remove(need(a, "name")?)?),
+        "autostart_status" => text(autostart::status()),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -363,9 +420,9 @@ fn remove(p: &Path) -> Result<(), String> {
     if p.is_dir() { fs::remove_dir_all(p).map_err(e) } else { fs::remove_file(p).map_err(e) }
 }
 
-struct Search { results: Mutex<Vec<String>>, stop: AtomicBool, done: AtomicBool }
+struct Search { owner: String, results: Mutex<Vec<String>>, stop: AtomicBool, done: AtomicBool }
 static SEARCHES: Mutex<BTreeMap<String, Arc<Search>>> = Mutex::new(BTreeMap::new());
-fn search(id: &str) -> Result<Arc<Search>, String> { SEARCHES.lock().unwrap().get(id).cloned().ok_or_else(|| "no such search".into()) }
+fn search(id: &str) -> Result<Arc<Search>, String> { SEARCHES.lock().unwrap().get(id).filter(|s| s.owner == agents::current()).cloned().ok_or_else(|| "no such search".into()) }
 
 fn glob(p: &[u8], s: &[u8]) -> bool {
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
@@ -390,7 +447,7 @@ fn start_search(a: &J) -> Result<Vec<J>, String> {
     let content = a.str("searchType") == Some("content");
     let max = a.num("maxResults").unwrap_or(1000.0) as usize;
     let hidden = a.flag("includeHidden");
-    let s = Arc::new(Search { results: Mutex::new(Vec::new()), stop: AtomicBool::new(false), done: AtomicBool::new(false) });
+    let s = Arc::new(Search { owner: agents::current(), results: Mutex::new(Vec::new()), stop: AtomicBool::new(false), done: AtomicBool::new(false) });
     let id = format!("s{}", &sys::new_token()[..8]);
     {
         let mut m = SEARCHES.lock().unwrap();

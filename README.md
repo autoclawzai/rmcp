@@ -6,7 +6,7 @@ Linux, Android/Termux, or Windows — over a token-protected HTTP endpoint.
 
 - **Zero dependencies.** No crates, no runtime, no Node/Python on the target.
 - **Single binary.** ~550–760 KB on the current CI targets.
-- **33 tools.** Shell/PTY sessions, file read/write/edit, directory trees, search,
+- **50 tools** (plus those of any modules). Shell/PTY sessions, file read/write/edit, directory trees, search,
   whole-file streaming upload/download (any size), process control, hashing, URL fetch, server introspection.
 - **Public or private.** Works behind Tailscale Funnel, a Cloudflare named tunnel,
   a reverse proxy, or an SSH forward on a LAN/VPN.
@@ -59,7 +59,7 @@ curl -s "$BASE/health"                       # -> ok
 curl -s -X POST "$BASE/mcp/$TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools | length'
-# -> 33
+# -> 50
 ```
 
 ---
@@ -109,10 +109,34 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
+## New in 0.3
+
+| Feature | How |
+| --- | --- |
+| Autostart | `rmcp autostart on [--boot] [--admin] --tunnel funnel` / `off` / `status`. Windows Task Scheduler, systemd, launchd, cron, Termux:Boot |
+| Self-healing | supervisor restarts a crashed or hung server; tunnels are health-checked and restarted when the network returns |
+| Busy port | next free port is used, and the holder is shown with the command to stop it (`rmcp port N`) |
+| Admin rights | `rmcp elevate [--minutes 60]` at the machine (UAC / sudo), then the `run_elevated` tool; `rmcp elevate-stop` |
+| Multiple agents | add `?agent=NAME` to the connector URL; own processes, searches, cwd, history; `agent_resume` |
+| Modules | `rmcp module examples`; other MCP servers' tools appear as `<module>__<tool>` |
+| SSH tunnels | `ssh_tunnel_start/list/stop` tools (OS OpenSSH, key auth), restored after restart |
+| System info | `system_info` tool, `sections="all"` for everything |
+| Diagnostics | `rmcp doctor` |
+
+Tunnels: `funnel`, `cloudflare` (downloaded from Cloudflare's GitHub release if missing),
+`localhostrun` and `pinggy` (OS `ssh`). Some need something on the machine: Tailscale for
+funnel, OpenSSH for the ssh-based ones, `curl` for downloads. The server itself needs nothing.
+
+Agent isolation stops agents interfering with each other. It is not a security boundary:
+everyone with the token has the same access. An elevation window applies to all of them.
+Processes do not survive a server restart; notes, cwd and command history do.
+
+---
+
 ## Common commands
 
 ```bash
-rmcp start [--port 8765] [--tunnel none|funnel|cloudflare|pinggy] [--funnel-port 443|8443|10000]
+rmcp start [--port 8765] [--tunnel none|funnel|cloudflare|localhostrun|pinggy] [--funnel-port 443|8443|10000]
 rmcp serve                 # foreground
 rmcp stop | restart | status | url
 rmcp rotate                # new token; old URL dies immediately

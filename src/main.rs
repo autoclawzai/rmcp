@@ -1,6 +1,13 @@
 // rmcp: self-hosted remote MCP server, zero crates
 #![allow(clippy::all)]
+mod agents;
+mod autostart;
+mod info;
 mod json;
+mod modules;
+mod net;
+mod privs;
+mod sshtun;
 mod sys;
 mod proc;
 mod tools;
@@ -10,7 +17,6 @@ mod http;
 use json::J;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,18 +33,26 @@ USAGE: rmcp <command> [options]
   rotate     new token (old URL dies immediately)
   logs       last log lines
   monitor    live view of tool calls and server events
-  install-boot   (Termux) start on device boot
+  autostart on|off|status [--boot] [--admin] [start options]
+  elevate [--minutes N]   let agents run admin commands for a while (asks UAC/sudo here)
+  elevate-stop            revoke it
+  module add <name> -- <command...> | add <name> --url U | list | remove <name> | examples
+  doctor         check prerequisites, show fixes
+  port <N>       who uses a port and how to stop it
 OPTIONS (start/serve):
-  --port N              local port (default 8765)
+  --port N              local port (default 8765; next free one is used if taken)
   --tunnel LIST         none | funnel | cloudflare | pinggy, comma separated (default none)
                         funnel = Tailscale Funnel (stable HTTPS URL, only needs Tailscale)
-  --funnel-port P       443 | 8443 | 10000 (default 443, never overwrites another service)
+                        cloudflare (downloaded if missing), localhostrun, pinggy (OS ssh)
+  --funnel-port P       443 | 8443 | 10000 (default: first free; never overwrites)
+  --cloudflared PATH    use this cloudflared binary
   --cf-token T          named Cloudflare tunnel (stable URL)
   --cf-url URL          public URL of that named tunnel
   --pinggy-token T      Pinggy Pro token (stable URL, no 60 min limit)
   --rotate-hours N      rotate token automatically (breaks saved connector URL)
   --on-url CMD          run CMD when a URL changes (env MCP_URL)
-ENV: RMCP_HOME (default ~/.rmcp)";
+Connector URL may end with ?agent=NAME to get a named, resumable workspace.
+ENV: RMCP_HOME (default ~/.rmcp), or --home DIR";
 
 fn opt(a: &[String], k: &str) -> Option<String> { a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned() }
 
@@ -60,6 +74,11 @@ fn pid_of(name: &str) -> Option<u32> {
         let c = String::from_utf8_lossy(&c);
         if !c.contains("\0serve") && !c.contains("\0supervise") { return None }
     }
+    if cfg!(windows) {
+        let me = std::env::current_exe().ok()?.file_name()?.to_string_lossy().to_lowercase();
+        let (_, o) = sys::run_timeout("tasklist", &["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"], 15).ok()?;
+        if !o.to_lowercase().starts_with(&format!("\"{me}\"")) { return None }
+    }
     Some(pid)
 }
 
@@ -75,7 +94,7 @@ fn on_signals() {
 fn tunnels(a: &[String]) -> Result<Vec<String>, String> {
     let list = opt(a, "--tunnel").unwrap_or_else(|| "none".into());
     list.split(',').map(str::trim).filter(|x| !x.is_empty() && *x != "none").map(|x| match x {
-        "funnel" | "cloudflare" | "pinggy" => Ok(x.to_string()),
+        "funnel" | "cloudflare" | "pinggy" | "localhostrun" => Ok(x.to_string()),
         _ => Err(format!("unknown tunnel: {x}")),
     }).collect()
 }
@@ -83,7 +102,13 @@ fn tunnels(a: &[String]) -> Result<Vec<String>, String> {
 fn serve(a: &[String]) -> Result<(), String> {
     if let Some(p) = pid_of("server.pid") { return Err(format!("already running (pid {p})")) }
     let port: u16 = opt(a, "--port").map(|p| p.parse().map_err(|_| "bad --port")).transpose()?.unwrap_or(8765);
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
+    let _ = fs::remove_file(sys::dir().join("warnings"));
+    let (listener, port, busy) = net::bind_next(port)?;
+    if let Some(w) = busy {
+        let msg = format!("WARNING: wanted port is busy, using {port} instead.\n{w}");
+        sys::log(&msg);
+        sys::append("warnings", &msg);
+    }
     // clean up tunnels left behind by a crashed instance
     #[cfg(any(target_os = "linux", target_os = "android"))]
     for p in sys::read_trim("tunnel.pids").unwrap_or_default().split_whitespace() {
@@ -97,8 +122,8 @@ fn serve(a: &[String]) -> Result<(), String> {
     STARTED.store(sys::now(), Ordering::Relaxed);
     on_signals();
     let which = tunnels(a)?;
-    let funnel_port: u16 = opt(a, "--funnel-port").map(|p| p.parse().map_err(|_| "bad --funnel-port")).transpose()?.unwrap_or(443);
-    if ![443, 8443, 10000].contains(&funnel_port) { return Err("--funnel-port must be 443, 8443 or 10000".into()) }
+    let funnel_port: Option<u16> = opt(a, "--funnel-port").map(|p| p.parse().map_err(|_| "bad --funnel-port")).transpose()?;
+    if funnel_port.map(|p| ![443, 8443, 10000].contains(&p)).unwrap_or(false) { return Err("--funnel-port must be 443, 8443 or 10000".into()) }
     let has = |n: &str| which.iter().any(|w| w == n);
     // a killed instance may have left its funnel entry behind
     if !has("funnel") { tunnel::funnel_off(); }
@@ -108,6 +133,8 @@ fn serve(a: &[String]) -> Result<(), String> {
         pinggy: has("pinggy"),
         funnel: has("funnel"),
         funnel_port,
+        localhostrun: has("localhostrun"),
+        cloudflared: opt(a, "--cloudflared"),
         cf_token: opt(a, "--cf-token").or_else(|| std::env::var("RMCP_CF_TOKEN").ok()),
         cf_url: opt(a, "--cf-url").map(|u| u.trim_end_matches('/').to_string()),
         pinggy_token: opt(a, "--pinggy-token").or_else(|| std::env::var("RMCP_PINGGY_TOKEN").ok()),
@@ -117,6 +144,9 @@ fn serve(a: &[String]) -> Result<(), String> {
     sys::log(&format!("server listening on 127.0.0.1:{port}"));
     eprintln!("listening on 127.0.0.1:{port}\nlocal URL: http://127.0.0.1:{port}/mcp/{}", sys::token());
     std::thread::spawn(move || http::serve(listener));
+    sys::log(&privs::notice());
+    eprintln!("{}", privs::notice());
+    sshtun::restore();
     let rotate_every: u64 = opt(a, "--rotate-hours").and_then(|h| h.parse::<u64>().ok()).unwrap_or(0) * 3600;
     let mut last = sys::now();
     while !STOP.load(Ordering::SeqCst) {
@@ -125,6 +155,8 @@ fn serve(a: &[String]) -> Result<(), String> {
     }
     sys::log("shutting down");
     tunnel::shutdown();
+    sshtun::shutdown();
+    modules::shutdown();
     proc::kill_all();
     std::thread::sleep(Duration::from_millis(500));
     for f in ["server.pid", "urls", "tunnel.pids"] { let _ = fs::remove_file(sys::dir().join(f)); }
@@ -138,7 +170,9 @@ fn supervise(a: &[String]) -> Result<(), String> {
     let mut fails = 0u32;
     while !STOP.load(Ordering::SeqCst) {
         let start = sys::now();
+        let _ = fs::remove_file(sys::dir().join("port"));
         let mut child = Command::new(&exe).arg("serve").args(a).stdin(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        let (mut dead, mut checked) = (0, sys::now());
         loop {
             if let Ok(Some(st)) = child.try_wait() {
                 if !STOP.load(Ordering::SeqCst) { sys::log(&format!("server exited ({st}), restarting")) }
@@ -152,11 +186,24 @@ fn supervise(a: &[String]) -> Result<(), String> {
                 let _ = child.wait();
                 break;
             }
+            // a process can be alive but hung: ask it
+            if sys::now() >= checked + 10 && sys::now() >= start + 20 {
+                checked = sys::now();
+                let ok = sys::read_trim("port").and_then(|p| p.parse().ok()).map(|p| net::probe(p, "/health", 8)).unwrap_or(false);
+                dead = if ok { 0 } else { dead + 1 };
+                if dead >= 3 {
+                    sys::log("self-heal: server not answering, restarting it");
+                    sys::kill_tree(child.id(), true);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
             std::thread::sleep(Duration::from_millis(300));
         }
-        fails = if sys::now() - start < 10 { fails + 1 } else { 0 };
-        if fails >= 5 { sys::log("server keeps failing, giving up"); break }
-        if !STOP.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_secs(1 + fails as u64 * 2)); }
+        // never give up: back off up to a minute
+        fails = if sys::now() - start < 10 { (fails + 1).min(30) } else { 0 };
+        for _ in 0..(1 + fails as u64 * 2) * 2 { if STOP.load(Ordering::SeqCst) { break } std::thread::sleep(Duration::from_millis(500)); }
     }
     let _ = fs::remove_file(sys::dir().join("super.pid"));
     Ok(())
@@ -184,7 +231,9 @@ fn start(a: &[String]) -> Result<(), String> {
         if pid_of("server.pid").is_none() { if i > 10 { return Err("failed to start, see `rmcp logs`".into()) } continue }
         if want == 0 || sys::read_trim("urls").map(|u| u.lines().count() >= want).unwrap_or(false) { break }
     }
+    if let Some(w) = sys::read_trim("warnings") { println!("{w}\n") }
     print_urls();
+    println!("{}", privs::notice());
     Ok(())
 }
 
@@ -237,8 +286,42 @@ fn follow(once: bool) {
     }
 }
 
+fn minutes(a: &[String]) -> u64 { opt(a, "--minutes").and_then(|m| m.parse().ok()).unwrap_or(60) }
+
+fn autostart_cmd(a: &[String]) -> Result<(), String> {
+    match a.first().map(String::as_str) {
+        Some("on") => {
+            let (boot, admin) = (a.iter().any(|x| x == "--boot"), a.iter().any(|x| x == "--admin"));
+            let keep: Vec<String> = a[1..].iter().filter(|x| *x != "--boot" && *x != "--admin").cloned().collect();
+            tunnels(&keep)?;
+            println!("{}", autostart::on(&keep, boot, admin)?);
+        }
+        Some("off") => println!("{}", autostart::off()?),
+        _ => println!("{}", autostart::status()),
+    }
+    Ok(())
+}
+
+fn module_cmd(a: &[String]) -> Result<String, String> {
+    let name = a.get(1).map(String::as_str);
+    match a.first().map(String::as_str) {
+        Some("add") => {
+            let cmd: Vec<String> = a.iter().position(|x| x == "--").map(|i| a[i + 1..].to_vec()).unwrap_or_default();
+            modules::add(name.ok_or("name required")?, &cmd, opt(a, "--url").as_deref())
+        }
+        Some("remove") => modules::remove(name.ok_or("name required")?),
+        Some("examples") => Ok(modules::EXAMPLES.into()),
+        _ => Ok(modules::list()),
+    }
+}
+
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    // scheduled tasks cannot set environment variables, so accept --home; everything after `--` belongs to a module
+    let end = a.iter().position(|x| x == "--").unwrap_or(a.len());
+    if let Some(i) = a[..end].iter().position(|x| x == "--home") {
+        if i + 1 < a.len() { std::env::set_var("RMCP_HOME", &a[i + 1]); a.drain(i..i + 2); }
+    }
     let rest = a.get(1..).unwrap_or(&[]);
     let r = match a.first().map(String::as_str) {
         Some("serve") => serve(rest),
@@ -257,20 +340,14 @@ fn main() {
         Some("rotate") => { sys::rotate(); print_urls(); Ok(()) }
         Some("logs") => { follow(true); Ok(()) }
         Some("monitor") => { follow(false); Ok(()) }
-        Some("install-boot") => (|| {
-            let d = sys::home().join(".termux/boot");
-            fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let f = d.join("rmcp");
-            fs::write(&f, format!("#!/data/data/com.termux/files/usr/bin/sh\ntermux-wake-lock\n'{}' start\n", exe.display())).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&f, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-            }
-            println!("installed {} (needs the Termux:Boot app)", f.display());
-            Ok(())
-        })(),
+        Some("install-boot") => autostart::on(rest, false, false).map(|m| println!("{m}")),
+        Some("autostart") => autostart_cmd(rest),
+        Some("elevate") => privs::elevate(minutes(rest)),
+        Some("elevate-serve") => privs::serve_helper(minutes(rest)),
+        Some("elevate-stop") => { privs::stop_helper(); println!("elevation revoked"); Ok(()) }
+        Some("module") => module_cmd(rest).map(|m| println!("{m}")),
+        Some("doctor") => { println!("{}", info::doctor()); Ok(()) }
+        Some("port") => rest.first().and_then(|p| p.parse().ok()).ok_or("usage: rmcp port <N>".to_string()).map(|p| println!("{}", net::describe(p))),
         _ => { println!("{HELP}"); Ok(()) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1) }
