@@ -2,7 +2,6 @@ name: build
 on:
   push:
     tags: ['v*']
-    branches: ['funnel-and-streaming']
   workflow_dispatch:
 jobs:
   unix:
