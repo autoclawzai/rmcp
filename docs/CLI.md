@@ -34,24 +34,17 @@ Exit code is `0` on success, `1` on error (errors are printed to stderr as
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--port N` | `8765` | Local TCP port; always bound to `127.0.0.1` |
-| `--tunnel LIST` | `cloudflare,pinggy` | Comma list; matching is substring-based. Use `none` to disable all built-in tunnels |
+| `--tunnel LIST` | `none` | Comma list of `funnel`, `cloudflare`, `pinggy`; unknown names are an error |
+| `--funnel-port P` | `443` | `443`, `8443` or `10000`. A port already serving something else is left untouched |
 | `--cf-token T` | — | Cloudflare **named** tunnel token (runs `cloudflared tunnel run` with `TUNNEL_TOKEN`) |
 | `--cf-url URL` | — | Public URL of that named tunnel; only used together with `--cf-token` |
 | `--pinggy-token T` | — | Pinggy Pro token; connects as `T@pro.pinggy.io` |
 | `--rotate-hours N` | `0` | Rotate the token every N hours; `0` disables. Breaks saved connector URLs |
 | `--on-url CMD` | — | Run `CMD` whenever a tunnel URL changes; env: `MCP_URL`, `MCP_TUNNEL` |
 
-Valid `--tunnel` values in practice:
-
-- `none` — no built-in tunnels (use Tailscale Funnel / proxy / named tunnel elsewhere)
-- `cloudflare` — quick Cloudflare tunnel only
-- `pinggy` — Pinggy only
-- `cloudflare,pinggy` — both (default)
-
-Unknown values are treated as "no provider" because of the substring matching; prefer
-the four forms above. Use `none` alone: `--tunnel none,cloudflare` still enables
-Cloudflare (substring match) and makes `start` wait for two URLs, so it waits the
-full ~30 s.
+`--tunnel funnel` runs `tailscale funnel --bg` for you, re-applies it if it disappears, and
+removes only its own entry on `stop`. It needs Tailscale logged in, with HTTPS certificates
+and Funnel enabled for the tailnet.
 
 ### Environment
 

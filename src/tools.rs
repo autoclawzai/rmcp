@@ -3,7 +3,7 @@ use crate::json::J;
 use crate::{obj, proc, sys, tunnel};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,9 +33,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
     ("get_more_search_results", "Read search results.", "sessionId:s! offset:n length:n"),
     ("stop_search", "Stop a search.", "sessionId:s!"),
     ("list_searches", "List searches.", ""),
-    ("download_chunk", "Read a file chunk as base64 (for transfer to client).", "path:s! offset:n length:n"),
-    ("upload_chunk", "Write a base64 chunk at offset (offset 0 truncates).", "path:s! data:s! offset:n"),
-    ("get_transfer_links", "Get HTTP URLs to download/upload a big file directly with curl or a browser.", "path:s!"),
+    ("get_transfer_links", "Get HTTP URLs that transfer a whole file of any size in one streamed request (curl or browser). Use for large or binary files.", "path:s!"),
     ("fetch_url", "Download a URL to a file on this device (needs curl).", "url:s! path:s!"),
     ("get_config", "Server config and system info.", ""),
     ("set_config_value", "Set config: shell, root_shell, file_read_line_limit.", "key:s! value:s!"),
@@ -227,30 +225,16 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
         }
         "stop_search" => { search(need(a, "sessionId")?)?.stop.store(true, Ordering::SeqCst); text("stopped") }
         "list_searches" => text(SEARCHES.lock().unwrap().iter().map(|(k, s)| format!("{k}: {} results, done={}", s.results.lock().unwrap().len(), s.done.load(Ordering::SeqCst))).collect::<Vec<_>>().join("\n")),
-        "download_chunk" => {
-            let mut f = fs::File::open(path(a, "path")?).map_err(e)?;
-            let size = f.metadata().map_err(e)?.len();
-            let off = a.num("offset").unwrap_or(0.0) as u64;
-            f.seek(SeekFrom::Start(off)).map_err(e)?;
-            let mut b = Vec::new();
-            f.take((a.num("length").unwrap_or(65536.0) as u64).min(4 << 20)).read_to_end(&mut b).map_err(e)?;
-            text(obj! {"size" => size, "offset" => off, "bytes" => b.len() as u64, "eof" => off + b.len() as u64 >= size, "data" => sys::b64(&b)}.dump())
-        }
-        "upload_chunk" => {
-            let data = sys::unb64(need(a, "data")?).ok_or("bad base64")?;
-            let off = a.num("offset").unwrap_or(0.0) as u64;
-            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(off == 0).open(path(a, "path")?).map_err(e)?;
-            f.seek(SeekFrom::Start(off)).map_err(e)?;
-            f.write_all(&data).map_err(e)?;
-            text(format!("{} bytes written at {off}", data.len()))
-        }
         "get_transfer_links" => {
             let p = path(a, "path")?.display().to_string();
             let q: String = p.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
             let t = sys::token();
-            let mut out = String::new();
-            for u in tunnel::bases() {
-                out.push_str(&format!("download: curl -o FILE '{u}/dl/{t}?path={q}'\nupload:   curl -T FILE '{u}/up/{t}?path={q}'\n"));
+            let mut bases = tunnel::bases();
+            bases.push(format!("http://127.0.0.1:{}", sys::read_trim("port").unwrap_or_else(|| "8765".into())));
+            let size = fs::metadata(path(a, "path")?).ok().filter(|m| m.is_file()).map(|m| format!("{} bytes", m.len())).unwrap_or_else(|| "new file".into());
+            let mut out = format!("{p} ({size}). Whole file in one request, any size; 127.0.0.1 works only on the device itself.\n");
+            for u in bases {
+                out.push_str(&format!("download: curl -f -o FILE '{u}/dl/{t}?path={q}'\nupload:   curl -f -T FILE '{u}/up/{t}?path={q}'\n"));
             }
             text(out)
         }
@@ -258,7 +242,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             let url = need(a, "url")?;
             if !url.starts_with("http://") && !url.starts_with("https://") { return Err("only http(s)".into()) }
             let p = path(a, "path")?;
-            let o = Command::new("curl").args(["-fsSL", "--max-time", "90", "-o"]).arg(&p).arg("--").arg(url).output().map_err(e)?;
+            let o = Command::new("curl").args(["-fsSL", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60", "-o"]).arg(&p).arg("--").arg(url).output().map_err(e)?;
             if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
             text(format!("saved {} ({} bytes)", p.display(), fs::metadata(&p).map_err(e)?.len()))
         }
@@ -315,7 +299,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
 fn read_limited(p: &Path, max: u64) -> Result<Vec<u8>, String> {
     let m = fs::metadata(p).map_err(e)?;
     // /proc and /sys report size 0, so read with a cap instead of trusting metadata
-    if m.is_file() && m.len() > max { return Err(format!("file is {} bytes; use download_chunk or get_transfer_links", m.len())) }
+    if m.is_file() && m.len() > max { return Err(format!("file is {} bytes; use get_transfer_links", m.len())) }
     if !m.is_file() && !m.is_dir() { return Err("not a regular file".into()) }
     let mut b = Vec::new();
     fs::File::open(p).map_err(e)?.take(max).read_to_end(&mut b).map_err(e)?;
@@ -330,7 +314,7 @@ fn read_file(a: &J) -> Result<Vec<J>, String> {
         if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
         o.stdout
     } else {
-        read_limited(&path(a, "path")?, 8 << 20)?
+        read_limited(&path(a, "path")?, 32 << 20)?
     };
     let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
         else if bytes.starts_with(b"GIF8") { "image/gif" } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" { "image/webp" } else { "" };

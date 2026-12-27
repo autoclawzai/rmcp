@@ -2,10 +2,10 @@
 use crate::json::J;
 use crate::{obj, sys, tools};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,17 +82,20 @@ fn unpct(s: &str) -> String {
 }
 
 fn connection(c: TcpStream) -> std::io::Result<()> {
-    c.set_read_timeout(Some(Duration::from_secs(120)))?;
     c.set_write_timeout(Some(Duration::from_secs(120)))?;
     let mut w = c.try_clone()?;
     let mut r = BufReader::new(c);
     loop {
         let mut head = Vec::new();
+        // exposed to the internet: idle or trickling clients get 15s per read and 30s for the whole header
+        r.get_ref().set_read_timeout(Some(Duration::from_secs(15)))?;
         {
+            let mut began = None;
             let mut limited = (&mut r).take(32 * 1024);
             loop {
                 let mut l = String::new();
                 if limited.read_line(&mut l)? == 0 { return Ok(()) }
+                if began.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(30) { return Ok(()) }
                 let l = l.trim_end().to_string();
                 if l.is_empty() { break }
                 head.push(l);
@@ -132,6 +135,7 @@ fn connection(c: TcpStream) -> std::io::Result<()> {
         if req.h("expect").map(|v| v.eq_ignore_ascii_case("100-continue")).unwrap_or(false) {
             w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
+        r.get_ref().set_read_timeout(Some(Duration::from_secs(120)))?;
         let mut body = Body { r: &mut r, left: if chunked { 0 } else { len }, chunked, done: false };
         let file = req.query.split('&').find_map(|kv| kv.strip_prefix("path=")).map(|p| sys::expand(&unpct(p)));
         match (route, req.method.as_str()) {
@@ -158,19 +162,28 @@ fn connection(c: TcpStream) -> std::io::Result<()> {
             ("dash", "GET") => send(&mut w, "200 OK", "text/html; charset=utf-8", dashboard().as_bytes(), keep)?,
             ("dl", "GET") => {
                 let f = file.as_ref().and_then(|p| fs::File::open(p).ok().filter(|_| p.is_file()));
-                let Some(mut f) = f else { return send(&mut w, "404 Not Found", "text/plain", b"no such file", false) };
+                let Some(f) = f else { return send(&mut w, "404 Not Found", "text/plain", b"no such file", false) };
                 let size = f.metadata()?.len();
                 let name: String = file.as_ref().unwrap().file_name().map(|n| n.to_string_lossy().replace(['"', '\r', '\n'], "_")).unwrap_or_default();
                 sys::log(&format!("download {name} ({size} bytes) by {who}"));
                 write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")?;
-                std::io::copy(&mut f, &mut w)?;
+                // whole file in one response, streamed: RAM use stays at 1 MB for any size
+                std::io::copy(&mut BufReader::with_capacity(1 << 20, f), &mut w)?;
                 return Ok(());
             }
             ("up", "PUT") | ("up", "POST") => {
                 let Some(p) = file else { return send(&mut w, "400 Bad Request", "text/plain", b"path= required", false) };
+                if !chunked && req.h("content-length").is_none() {
+                    return send(&mut w, "411 Length Required", "text/plain", b"send Content-Length", false);
+                }
                 let mut tmp = p.clone().into_os_string();
-                tmp.push(".part");
-                let res = fs::File::create(&tmp).and_then(|mut f| std::io::copy(&mut body, &mut f)).and_then(|n| fs::rename(&tmp, &p).map(|_| n));
+                tmp.push(format!(".{}.part", &sys::new_token()[..8]));
+                let res = fs::File::create(&tmp).and_then(|f| {
+                    let mut f = BufWriter::with_capacity(1 << 20, f);
+                    let n = std::io::copy(&mut body, &mut f)?;
+                    f.flush()?;
+                    Ok(n)
+                }).and_then(|n| fs::rename(&tmp, &p).map(|_| n));
                 match res {
                     Ok(n) => { sys::log(&format!("upload {} ({n} bytes) by {who}", p.display())); send(&mut w, "200 OK", "text/plain", format!("saved {n} bytes\n").as_bytes(), false)? }
                     Err(x) => { let _ = fs::remove_file(&tmp); send(&mut w, "500 Internal Server Error", "text/plain", x.to_string().as_bytes(), false)? }

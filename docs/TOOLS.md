@@ -1,6 +1,6 @@
 # Tools reference
 
-rmcp exposes **35 MCP tools**. Every call returns the standard MCP result:
+rmcp exposes **33 MCP tools**. Every call returns the standard MCP result:
 
 ```json
 {"content":[{"type":"text","text":"…"}],"isError":false}
@@ -189,8 +189,7 @@ Read a text file, an image, or a URL.
 
 Behaviour:
 
-- Files larger than **8 MiB** are refused; the error suggests `download_chunk` or
-  `get_transfer_links`.
+- Files larger than **32 MiB** are refused; the error suggests `get_transfer_links`.
 - PNG, JPEG, GIF and WebP are returned as MCP `image` content.
 - Other non-UTF-8 data is returned as text with a base64 body.
 - When only part of the file is shown, the text starts with
@@ -485,45 +484,9 @@ s1a2b3c4: 42 results, done=false
 
 ---
 
-## Transfer (4)
+## Transfer (2)
 
-### `download_chunk`
-
-Read a chunk as base64 for client-side transfer.
-
-| Argument | Type | Required | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `path` | string | yes | — | File |
-| `offset` | number | no | `0` | Byte offset |
-| `length` | number | no | `65536` | Capped at 4 MiB |
-
-Returns JSON **as text**:
-
-```json
-{"size":123456,"offset":0,"bytes":65536,"eof":false,"data":"<base64>"}
-```
-
-Loop until `eof` is true.
-
----
-
-### `upload_chunk`
-
-Write a base64 chunk at an offset.
-
-| Argument | Type | Required | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `path` | string | yes | — | Target |
-| `data` | string | yes | — | Base64 |
-| `offset` | number | no | `0` | `0` truncates the file first |
-
-Returns `<N> bytes written at <offset>`.
-
-Notes:
-
-- Writes are direct (no `.part` temp, no fsync).
-- Use `offset=0` for the first chunk; subsequent chunks append at their byte offset.
-- For large files over a stable tunnel, `/up` is faster (no base64 overhead).
+Large files are moved whole, in one streamed HTTP request, through the links below.
 
 ---
 
@@ -714,7 +677,7 @@ JSON-RPC errors. Typical messages:
 
 - `missing argument: <name>`
 - `no session with pid N`
-- `file is N bytes; use download_chunk or get_transfer_links`
+- `file is N bytes; use get_transfer_links`
 - `refusing to delete / or home`
 - `expected 1 match(es), found 0; nothing changed`
 - `no root shell found (set config root_shell)`
@@ -732,7 +695,7 @@ statistics are guarded by mutexes. A slow tool blocks only its own request.
 ### Safety notes
 
 - `start_process`, `write_file`, `edit_block`, `delete_path`, `move_file`,
-  `copy_file`, `kill_process` and `upload_chunk` can destroy data or stop critical
+  `copy_file`, `kill_process` can destroy data or stop critical
   processes.
 - There is no confirmation prompt and no path allowlist.
 - Treat the token as equivalent to a shell account.

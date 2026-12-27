@@ -166,7 +166,7 @@ text as untrusted, but this is not guaranteed.
 Practical mitigations:
 
 - Use a client that asks for approval before tool calls, especially
-  `start_process`, `write_file`, `delete_path`, `kill_process`, `upload_chunk`.
+  `start_process`, `write_file`, `delete_path`, `kill_process`.
 - Do not connect rmcp to an agent that runs fully autonomously on a machine with
   valuable data.
 - Keep backups of anything important.

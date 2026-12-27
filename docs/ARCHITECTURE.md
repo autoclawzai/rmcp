@@ -29,7 +29,7 @@ read-only dashboard, SSE streaming, resource subscriptions, prompts, or sampling
 | `json.rs` | Minimal JSON parser/serializer (depth limit 64, `\uXXXX` + surrogate pairs) |
 | `sys.rs` | Paths, token generation/rotation, constant-time compare, logging, base64, SHA-256, process kill, shell discovery |
 | `proc.rs` | Process sessions: pipes or PTY, ring buffer, stdin, wait heuristics, tree kill |
-| `tools.rs` | Tool registry (name/description/schema) and all 35 implementations |
+| `tools.rs` | Tool registry (name/description/schema) and all 33 implementations |
 | `tunnel.rs` | Supervised Cloudflare/Pinggy tunnels, URL scraping, health watchdog, restart/backoff |
 
 There is no async runtime. Threads are used directly:
@@ -126,7 +126,7 @@ token is not distinguished from a missing route.
 | --- | --- |
 | `initialize` | protocol version (echoes requested or `2025-06-18`), `capabilities.tools`, `serverInfo {name:"rmcp", version}`, usage instructions |
 | `ping` | `{}` |
-| `tools/list` | all 35 tool definitions |
+| `tools/list` | all 33 tool definitions |
 | `tools/call` | executes a tool; tool failures are `isError: true` with HTTP 200 |
 | `resources/list` | `[]` |
 | `prompts/list` | `[]` |
@@ -238,13 +238,12 @@ background session.
 
 ## 7. Files and transfers
 
-- `read_file` caps inline reads at **8 MiB**; larger files must use
-  `download_chunk` (4 MiB max per chunk) or `/dl` / `get_transfer_links`.
+- `read_file` caps inline reads at **32 MiB**; larger files use
+  `/dl` / `get_transfer_links`.
 - Images (PNG/JPEG/GIF/WebP) are returned as MCP `image` content.
 - Non-UTF-8 data is returned as base64 text.
 - `write_file` supports UTF-8 or base64 and rewrite/append.
-- `/up` streams to `<path>.part`, then renames atomically; `upload_chunk` writes at
-  an offset directly (offset 0 truncates).
+- `/up` requires a length, streams to a temporary `.part` file, then renames atomically.
 - `copy_file` recurses; refuses a destination inside the source.
 - `delete_path` refuses `/` and the user's home; directories need `recursive=true`
   unless empty.
@@ -339,7 +338,6 @@ Pinggy connection trusts the host key on first use.
 | Inline file read | 8 MiB |
 | `read_multiple_files` per file | 1 MiB |
 | Content search file size | 4 MiB |
-| Transfer chunk | 4 MiB (default 64 KiB) |
 | Search sessions | 50 (finished pruned when full; running never evicted) |
 | Search results default cap | 1000 |
 | Auth failure delay | 700 ms |

@@ -1,11 +1,12 @@
-// Supervised cloudflared + pinggy tunnels with auto-reconnect and health watchdog
+// Public ingress: Tailscale Funnel, or optional supervised cloudflared / pinggy tunnels
 use crate::json::J;
 use crate::{obj, sys};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -13,6 +14,8 @@ pub struct Cfg {
     pub port: u16,
     pub cloudflare: bool,
     pub pinggy: bool,
+    pub funnel: bool,
+    pub funnel_port: u16,
     pub cf_token: Option<String>,
     pub cf_url: Option<String>,
     pub pinggy_token: Option<String>,
@@ -29,7 +32,7 @@ pub fn status() -> J {
         "up_since" => if t.up_since > 0 { sys::iso(t.up_since) } else { String::new() }, "restarts" => t.restarts}).collect())
 }
 pub fn restart() { for t in TUNS.lock().unwrap().iter() { if t.pid > 1 { sys::kill_tree(t.pid, true); } } }
-pub fn shutdown() { STOPPING.store(true, Ordering::SeqCst); restart(); }
+pub fn shutdown() { STOPPING.store(true, Ordering::SeqCst); restart(); funnel_off(); }
 
 fn update(name: &str, f: impl FnOnce(&mut Tun)) {
     let mut v = TUNS.lock().unwrap();
@@ -99,13 +102,7 @@ fn watch_output(name: &'static str, r: impl Read + Send + 'static, cfg: Cfg) {
                 if changed {
                     sys::log(&format!("{name} url: {url}"));
                     update(name, |t| { t.url = Some(url.clone()); t.up_since = sys::now(); });
-                    if let Some(hook) = &cfg.on_url {
-                        let full = format!("{url}/mcp/{}", sys::token());
-                        let mut h = crate::proc::shell_command(hook, &sys::default_shell());
-                        if let Ok(mut ch) = h.env("MCP_URL", full).env("MCP_TUNNEL", name).spawn() {
-                            std::thread::spawn(move || { let _ = ch.wait(); });
-                        }
-                    }
+                    on_url(&cfg, name, &url);
                 }
             }
         }
@@ -113,6 +110,7 @@ fn watch_output(name: &'static str, r: impl Read + Send + 'static, cfg: Cfg) {
 }
 
 pub fn start(cfg: Cfg) {
+    if cfg.funnel { start_funnel(cfg.clone()) }
     let mut names = Vec::new();
     if cfg.cloudflare { names.push("cloudflare") }
     if cfg.pinggy { names.push("pinggy") }
@@ -162,5 +160,172 @@ pub fn start(cfg: Cfg) {
                 std::thread::sleep(Duration::from_secs(backoff));
             }
         });
+    }
+}
+
+fn on_url(cfg: &Cfg, name: &str, url: &str) {
+    let Some(hook) = &cfg.on_url else { return };
+    let mut h = crate::proc::shell_command(hook, &sys::default_shell());
+    if let Ok(mut ch) = h.env("MCP_URL", format!("{url}/mcp/{}", sys::token())).env("MCP_TUNNEL", name).spawn() {
+        std::thread::spawn(move || { let _ = ch.wait(); });
+    }
+}
+
+// ---- Tailscale Funnel: config lives in tailscaled, so we apply it and keep checking it ----
+
+static FUNNEL: Mutex<()> = Mutex::new(());
+
+fn tailscale_bin() -> Option<PathBuf> {
+    sys::which("tailscale").or_else(|| {
+        ["C:\\Program Files\\Tailscale\\tailscale.exe", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+            .iter().map(PathBuf::from).find(|p| p.is_file())
+    })
+}
+
+/// Run the tailscale CLI with a deadline (it blocks forever if Funnel is not enabled for the tailnet).
+fn tailscale(args: &[&str]) -> Result<String, String> {
+    let bin = tailscale_bin().ok_or("tailscale CLI not found")?;
+    let mut c = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    let drain = |r: Box<dyn Read + Send>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (b, d) = (buf.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut r = r;
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = r.read(&mut tmp) {
+                if n == 0 { break }
+                b.lock().unwrap().extend_from_slice(&tmp[..n]);
+            }
+            d.store(true, Ordering::SeqCst);
+        });
+        (buf, done)
+    };
+    let out = drain(Box::new(c.stdout.take().unwrap()));
+    let err = drain(Box::new(c.stderr.take().unwrap()));
+    let start = Instant::now();
+    let status = loop {
+        if let Ok(Some(s)) = c.try_wait() { break Some(s) }
+        if start.elapsed() > Duration::from_secs(25) { let _ = c.kill(); let _ = c.wait(); break None }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for _ in 0..20 {
+        if out.1.load(Ordering::SeqCst) && err.1.load(Ordering::SeqCst) { break }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let so = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+    let se = String::from_utf8_lossy(&err.0.lock().unwrap()).into_owned();
+    match status {
+        Some(s) if s.success() => Ok(so),
+        Some(_) => Err(format!("{} {}", so.trim(), se.trim())),
+        None => Err(format!("timed out: {} {}", so.trim(), se.trim())),
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Port { Free, Ours { public: bool }, Taken(String) }
+
+/// Who owns this HTTPS port in `tailscale serve status --json`?
+fn port_state(json: &str, port: u16, local: u16) -> Port {
+    let Some(j) = J::parse(json.trim()) else { return Port::Taken("unreadable serve status".into()) };
+    let mut all = vec![&j];
+    if let Some(J::Obj(f)) = j.get("Foreground") { all.extend(f.iter().map(|(_, v)| v)) }
+    let suffix = format!(":{port}");
+    let want = format!("http://127.0.0.1:{local}");
+    let mut state = Port::Free;
+    for c in all {
+        if c.get("TCP").and_then(|t| t.get(&port.to_string())).is_none() { continue }
+        let Some(J::Obj(web)) = c.get("Web") else { return Port::Taken("a TCP forward".into()) };
+        let Some((host, w)) = web.iter().find(|(h, _)| h.ends_with(&suffix)) else { return Port::Taken("a TCP forward".into()) };
+        let Some(J::Obj(handlers)) = w.get("Handlers") else { return Port::Taken("an unknown handler".into()) };
+        let ours = handlers.len() == 1 && handlers[0].0 == "/" && handlers[0].1.str("Proxy") == Some(want.as_str());
+        if !ours {
+            return Port::Taken(handlers.iter().map(|(p, h)| format!("{p} -> {}", h.str("Proxy").unwrap_or("?"))).collect::<Vec<_>>().join(", "));
+        }
+        state = Port::Ours { public: c.get("AllowFunnel").map(|a| a.flag(host)).unwrap_or(false) };
+    }
+    state
+}
+
+fn funnel_url(port: u16) -> Result<String, String> {
+    let s = tailscale(&["status", "--json", "--peers=false"])?;
+    let host = J::parse(s.trim()).and_then(|j| j.get("Self").and_then(|s| s.str("DNSName")).map(|h| h.trim_end_matches('.').to_string()))
+        .filter(|h| !h.is_empty()).ok_or("no MagicDNS name (is Tailscale logged in?)")?;
+    Ok(if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") })
+}
+
+fn funnel_apply(port: u16, local: u16) -> Result<String, String> {
+    let _g = FUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.load(Ordering::SeqCst) { return Err("stopping".into()) }
+    let state = port_state(&tailscale(&["serve", "status", "--json"])?, port, local);
+    if let Port::Taken(by) = &state {
+        return Err(format!("port {port} already serves {by}; not touching it, pick another with --funnel-port (443, 8443, 10000)"));
+    }
+    if state != (Port::Ours { public: true }) {
+        // remember it first, so `stop` can clean up even if we are killed right after
+        sys::write_private("funnel.port", &format!("{port} {local}"));
+        tailscale(&["funnel", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{local}")])?;
+    } else {
+        sys::write_private("funnel.port", &format!("{port} {local}"));
+    }
+    funnel_url(port)
+}
+
+/// Remove our Funnel entry, and only ours.
+pub fn funnel_off() {
+    let _g = FUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = sys::read_trim("funnel.port") else { return };
+    let mut it = s.split_whitespace().filter_map(|x| x.parse::<u16>().ok());
+    let (Some(port), Some(local)) = (it.next(), it.next()) else { return };
+    let res = tailscale(&["serve", "status", "--json"]).and_then(|j| match port_state(&j, port, local) {
+        Port::Ours { .. } => tailscale(&["funnel", &format!("--https={port}"), "off"]).map(|_| ()),
+        _ => Ok(()),
+    });
+    match res {
+        Ok(()) => { let _ = std::fs::remove_file(sys::dir().join("funnel.port")); sys::log(&format!("funnel on port {port} removed")) }
+        Err(x) => sys::log(&format!("funnel off failed: {x}")),
+    }
+}
+
+fn start_funnel(cfg: Cfg) {
+    TUNS.lock().unwrap().push(Tun { name: "funnel", url: None, pid: 0, up_since: 0, restarts: 0 });
+    std::thread::spawn(move || {
+        let mut last_err = String::new();
+        while !STOPPING.load(Ordering::SeqCst) {
+            let wait = match funnel_apply(cfg.funnel_port, cfg.port) {
+                Ok(url) => {
+                    last_err.clear();
+                    let changed = TUNS.lock().unwrap().iter().any(|t| t.name == "funnel" && t.url.as_deref() != Some(&url));
+                    if changed {
+                        sys::log(&format!("funnel url: {url}"));
+                        update("funnel", |t| { t.url = Some(url.clone()); t.up_since = sys::now(); });
+                        on_url(&cfg, "funnel", &url);
+                    }
+                    30
+                }
+                Err(x) => {
+                    if x != last_err { sys::log(&format!("funnel: {x}")); last_err = x; }
+                    update("funnel", |t| { if t.url.take().is_some() { t.restarts += 1 } t.up_since = 0; });
+                    15
+                }
+            };
+            for _ in 0..wait { if STOPPING.load(Ordering::SeqCst) { break } std::thread::sleep(Duration::from_secs(1)); }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const S: &str = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"a.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},"AllowFunnel":{"a.ts.net:443":true}}"#;
+    #[test]
+    fn port_ownership() {
+        assert_eq!(port_state(S, 443, 8787), Port::Ours { public: true });
+        assert!(matches!(port_state(S, 443, 8765), Port::Taken(_)));
+        assert_eq!(port_state(S, 8443, 8765), Port::Free);
+        assert_eq!(port_state("{}", 443, 8765), Port::Free);
+        assert!(matches!(port_state("garbage", 443, 8765), Port::Taken(_)));
+        assert!(matches!(port_state(r#"{"TCP":{"443":{"TCPForward":"x"}}}"#, 443, 8765), Port::Taken(_)));
     }
 }

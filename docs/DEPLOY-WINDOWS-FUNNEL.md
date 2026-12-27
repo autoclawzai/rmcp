@@ -1,5 +1,8 @@
 # Deploying rmcp on Windows with Tailscale Funnel
 
+> Since 0.2.0 one command does the Funnel setup: `rmcp.exe start --tunnel funnel`
+> (add `--funnel-port 8443` if port 443 already serves something else).
+
 This is the recommended stable setup for a Windows host:
 
 ```
@@ -113,7 +116,7 @@ curl.exe -s -X POST http://127.0.0.1:8765/mcp/%T% -H "Content-Type: application/
 > CMD expands `%T%` before running the line. Put `set /p` and the `curl` on
 > **separate lines** (or use `cmd /v:on` + `!T!`).
 
-The response must contain 35 tools. Then:
+The response must contain 33 tools. Then:
 
 ```cmd
 C:\Users\<you>\bin\rmcp.exe stop

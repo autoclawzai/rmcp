@@ -30,7 +30,9 @@ USAGE: rmcp <command> [options]
   install-boot   (Termux) start on device boot
 OPTIONS (start/serve):
   --port N              local port (default 8765)
-  --tunnel LIST         cloudflare,pinggy | cloudflare | pinggy | none (default both)
+  --tunnel LIST         none | funnel | cloudflare | pinggy, comma separated (default none)
+                        funnel = Tailscale Funnel (stable HTTPS URL, only needs Tailscale)
+  --funnel-port P       443 | 8443 | 10000 (default 443, never overwrites another service)
   --cf-token T          named Cloudflare tunnel (stable URL)
   --cf-url URL          public URL of that named tunnel
   --pinggy-token T      Pinggy Pro token (stable URL, no 60 min limit)
@@ -70,6 +72,14 @@ fn on_signals() {
     }
 }
 
+fn tunnels(a: &[String]) -> Result<Vec<String>, String> {
+    let list = opt(a, "--tunnel").unwrap_or_else(|| "none".into());
+    list.split(',').map(str::trim).filter(|x| !x.is_empty() && *x != "none").map(|x| match x {
+        "funnel" | "cloudflare" | "pinggy" => Ok(x.to_string()),
+        _ => Err(format!("unknown tunnel: {x}")),
+    }).collect()
+}
+
 fn serve(a: &[String]) -> Result<(), String> {
     if let Some(p) = pid_of("server.pid") { return Err(format!("already running (pid {p})")) }
     let port: u16 = opt(a, "--port").map(|p| p.parse().map_err(|_| "bad --port")).transpose()?.unwrap_or(8765);
@@ -86,11 +96,18 @@ fn serve(a: &[String]) -> Result<(), String> {
     sys::token();
     STARTED.store(sys::now(), Ordering::Relaxed);
     on_signals();
-    let which = opt(a, "--tunnel").unwrap_or_else(|| "cloudflare,pinggy".into());
+    let which = tunnels(a)?;
+    let funnel_port: u16 = opt(a, "--funnel-port").map(|p| p.parse().map_err(|_| "bad --funnel-port")).transpose()?.unwrap_or(443);
+    if ![443, 8443, 10000].contains(&funnel_port) { return Err("--funnel-port must be 443, 8443 or 10000".into()) }
+    let has = |n: &str| which.iter().any(|w| w == n);
+    // a killed instance may have left its funnel entry behind
+    if !has("funnel") { tunnel::funnel_off(); }
     tunnel::start(tunnel::Cfg {
         port,
-        cloudflare: which.contains("cloudflare"),
-        pinggy: which.contains("pinggy"),
+        cloudflare: has("cloudflare"),
+        pinggy: has("pinggy"),
+        funnel: has("funnel"),
+        funnel_port,
         cf_token: opt(a, "--cf-token").or_else(|| std::env::var("RMCP_CF_TOKEN").ok()),
         cf_url: opt(a, "--cf-url").map(|u| u.trim_end_matches('/').to_string()),
         pinggy_token: opt(a, "--pinggy-token").or_else(|| std::env::var("RMCP_PINGGY_TOKEN").ok()),
@@ -160,13 +177,12 @@ fn start(a: &[String]) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000 | 0x0000_0200); // no window, new process group
     }
+    let want = tunnels(a)?.len();
     c.spawn().map_err(|e| e.to_string())?;
-    let want_tunnel = opt(a, "--tunnel").map(|t| t != "none").unwrap_or(true);
-    let want = opt(a, "--tunnel").unwrap_or_else(|| "cloudflare,pinggy".into()).split(',').count();
     for i in 0..60 {
         std::thread::sleep(Duration::from_millis(500));
         if pid_of("server.pid").is_none() { if i > 10 { return Err("failed to start, see `rmcp logs`".into()) } continue }
-        if !want_tunnel || sys::read_trim("urls").map(|u| u.lines().count() >= want).unwrap_or(false) { break }
+        if want == 0 || sys::read_trim("urls").map(|u| u.lines().count() >= want).unwrap_or(false) { break }
     }
     print_urls();
     Ok(())
@@ -175,7 +191,7 @@ fn start(a: &[String]) -> Result<(), String> {
 fn stop() {
     // on Windows there are no signals, so kill the whole tree
     let p = pid_of("super.pid").or_else(|| pid_of("server.pid"));
-    let Some(p) = p else { println!("not running"); return };
+    let Some(p) = p else { tunnel::funnel_off(); println!("not running"); return };
     #[cfg(unix)]
     unsafe { sys::kill(p as i32, 15); }
     #[cfg(windows)]
@@ -184,6 +200,8 @@ fn stop() {
         if pid_of("super.pid").is_none() && pid_of("server.pid").is_none() { break }
         std::thread::sleep(Duration::from_millis(200));
     }
+    // Windows kills the server outright, so remove the funnel entry from here too
+    tunnel::funnel_off();
     println!("stopped");
 }
 

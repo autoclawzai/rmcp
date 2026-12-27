@@ -209,7 +209,7 @@ If `--resolve` works but plain DNS does not, the service is fine; fix DNS.
 ### Reverse proxy returns 413
 
 The proxy body limit is too low for your upload. `/mcp` caps at 64 MiB internally;
-`/up` streams without an rmcp-side cap. Raise the proxy limit or use chunked tools.
+`/up` streams without an rmcp-side cap. Raise the proxy limit (uploads are a single request).
 
 ### TLS errors behind a proxy
 
@@ -285,11 +285,10 @@ to `~/.rmcp/known_hosts` (`StrictHostKeyChecking=accept-new`).
 
 ## 5. Tools
 
-### `file is N bytes; use download_chunk or get_transfer_links`
+### `file is N bytes; use get_transfer_links`
 
-`read_file` refuses files over 8 MiB. Use:
+`read_file` refuses files over 32 MiB. Use:
 
-- `download_chunk` (4 MiB max per call, base64);
 - `/dl/<token>?path=…` (raw HTTP);
 - `get_transfer_links` (only for rmcp-managed tunnels).
 

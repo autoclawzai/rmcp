@@ -103,7 +103,7 @@ cargo build --release --target aarch64-pc-windows-msvc
 
 End-to-end test over the HTTP API. It starts from an existing server and exercises
 every tool, including process sessions, PTY (when available), file operations,
-search, chunked transfer, `/dl`/`/up`, config, token rotation and the dashboard.
+search, `/dl`/`/up`, config, token rotation and the dashboard.
 
 ```bash
 # terminal 1

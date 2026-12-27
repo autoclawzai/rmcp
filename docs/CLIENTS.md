@@ -32,7 +32,7 @@ A typical client session looks like this:
 ← result.serverInfo.name = "rmcp"
 → notifications/initialized   (202, no body)
 → tools/list
-← 35 tools
+← 33 tools
 ```
 
 rmcp is stateless: `initialize` is answered but not enforced, and every request

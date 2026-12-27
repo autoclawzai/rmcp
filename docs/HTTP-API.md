@@ -105,7 +105,7 @@ Rules:
 | --- | --- | --- |
 | `initialize` | `protocolVersion` (optional) | protocol version, capabilities, server info, instructions |
 | `ping` | — | `{}` |
-| `tools/list` | — | 35 tool definitions |
+| `tools/list` | — | 33 tool definitions |
 | `tools/call` | `name`, `arguments` | `{content:[…], isError:bool}` |
 | `resources/list` | — | `[]` |
 | `prompts/list` | — | `[]` |

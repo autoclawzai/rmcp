@@ -6,12 +6,12 @@ Linux, Android/Termux, or Windows — over a token-protected HTTP endpoint.
 
 - **Zero dependencies.** No crates, no runtime, no Node/Python on the target.
 - **Single binary.** ~550–760 KB on the current CI targets.
-- **35 tools.** Shell/PTY sessions, file read/write/edit, directory trees, search,
-  chunked upload/download, process control, hashing, URL fetch, server introspection.
+- **33 tools.** Shell/PTY sessions, file read/write/edit, directory trees, search,
+  whole-file streaming upload/download (any size), process control, hashing, URL fetch, server introspection.
 - **Public or private.** Works behind Tailscale Funnel, a Cloudflare named tunnel,
   a reverse proxy, or an SSH forward on a LAN/VPN.
-- **Built-in tunnels (optional).** Quick Cloudflare tunnels and Pinggy, supervised
-  with health checks, or run with `--tunnel none` and bring your own ingress.
+- **Tailscale Funnel built in.** `--tunnel funnel` publishes a stable HTTPS URL. No tunnel
+  is started by default; Cloudflare quick tunnels and Pinggy stay available as opt-ins.
 
 > **Security warning**
 > rmcp is a remote shell. Anyone who has the connector URL (which contains the token)
@@ -27,8 +27,11 @@ Linux, Android/Termux, or Windows — over a token-protected HTTP endpoint.
 # build (Rust 1.70+)
 cargo build --release
 
-# start in the background with no built-in tunnel
-./target/release/rmcp start --tunnel none
+# start in the background, local only
+./target/release/rmcp start
+
+# or expose it over HTTPS with Tailscale Funnel
+./target/release/rmcp start --tunnel funnel --funnel-port 8443
 
 # show the connector URL
 ./target/release/rmcp url
@@ -56,7 +59,7 @@ curl -s "$BASE/health"                       # -> ok
 curl -s -X POST "$BASE/mcp/$TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools | length'
-# -> 35
+# -> 33
 ```
 
 ---
@@ -109,7 +112,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Common commands
 
 ```bash
-rmcp start [--port 8765] [--tunnel none|cloudflare|pinggy|cloudflare,pinggy]
+rmcp start [--port 8765] [--tunnel none|funnel|cloudflare|pinggy] [--funnel-port 443|8443|10000]
 rmcp serve                 # foreground
 rmcp stop | restart | status | url
 rmcp rotate                # new token; old URL dies immediately
@@ -178,7 +181,7 @@ uninstall: [docs/DEPLOY-WINDOWS-FUNNEL.md](docs/DEPLOY-WINDOWS-FUNNEL.md).
 - **JSON responses, no SSE.** `POST /mcp/<token>` returns `application/json` for
   each request. Notifications get `202 Accepted`.
 - **Explicit limits.** 64 MiB request bodies, 4 MiB process output ring buffer,
-  8 MiB inline file reads, 4 MiB transfer chunks, 128 concurrent HTTP connections.
+  32 MiB inline file reads via read_file, 128 concurrent HTTP connections.
 
 ---
 
