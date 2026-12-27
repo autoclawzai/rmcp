@@ -237,7 +237,7 @@ fn dashboard() -> String {
     r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>rmcp monitor</title>
 <style>:root{color-scheme:light dark}body{font:13px monospace;margin:12px}pre{white-space:pre-wrap;word-break:break-all}</style>
 <h3>rmcp live monitor</h3><pre id=s>loading…</pre>
-<script>const t=location.pathname.split('/')[2];async function f(){try{const j=await(await fetch('/status/'+t)).json();
+<script>const p=location.pathname.split('/'),t=p.pop();p.pop();const base=p.join('/');async function f(){try{const j=await(await fetch(base+'/status/'+t)).json();
 const r=j.recent;delete j.recent;document.getElementById('s').textContent=JSON.stringify(j,null,2)+'\n\nRECENT CALLS\n'+r.join('\n')}
 catch(e){document.getElementById('s').textContent='offline / token changed'}setTimeout(f,2000)}f()</script>"#.to_string()
 }

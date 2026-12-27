@@ -12,6 +12,13 @@ thread_local! { static CUR: RefCell<(String, String)> = RefCell::new(("default".
 static ALIAS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 static LOCK: Mutex<()> = Mutex::new(());
 
+static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--no-isolation` for this run, or `rmcp isolation off` (takes effect immediately).
+pub fn set_shared(v: bool) { SHARED.store(v, std::sync::atomic::Ordering::SeqCst) }
+pub fn shared() -> bool { SHARED.load(std::sync::atomic::Ordering::SeqCst) || sys::config().str("isolation") == Some("off") }
+pub fn may_access(owner: &str) -> bool { shared() || owner == current() }
+fn workspace() -> String { if shared() { "shared".into() } else { current() } }
+
 pub fn clean(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect() }
 
 /// Priority: explicit ?agent= / X-Agent name, else the MCP session id (which agent_resume can remap).
@@ -32,8 +39,7 @@ fn file(name: &str) -> PathBuf {
 }
 pub fn state(name: &str) -> J { fs::read_to_string(file(name)).ok().and_then(|s| J::parse(&s)).unwrap_or(J::Obj(vec![])) }
 
-fn update(f: impl FnOnce(&mut Vec<(String, J)>)) {
-    let name = current();
+fn update(name: String, f: impl FnOnce(&mut Vec<(String, J)>)) {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let J::Obj(mut o) = state(&name) else { return };
     f(&mut o);
@@ -44,7 +50,7 @@ fn update(f: impl FnOnce(&mut Vec<(String, J)>)) {
 }
 fn set(o: &mut Vec<(String, J)>, k: &str, v: J) { o.retain(|(n, _)| n != k); o.push((k.into(), v)); }
 fn push(k: &str, v: String) {
-    update(|o| {
+    update(current(), |o| {
         let mut a = match o.iter().find(|(n, _)| n == k) { Some((_, J::Arr(a))) => a.clone(), _ => Vec::new() };
         a.push(J::from(v));
         let n = a.len().saturating_sub(50);
@@ -52,14 +58,14 @@ fn push(k: &str, v: String) {
     })
 }
 
-pub fn cwd() -> PathBuf { state(&current()).str("cwd").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(sys::home) }
+pub fn cwd() -> PathBuf { state(&workspace()).str("cwd").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(sys::home) }
 /// Relative paths resolve against the calling agent's working directory.
 pub fn path(p: &str) -> PathBuf { let x = sys::expand(p); if x.is_absolute() { x } else { cwd().join(x) } }
 pub fn set_cwd(p: &str) -> Result<String, String> {
     let d = path(p);
     if !d.is_dir() { return Err(format!("not a directory: {}", d.display())) }
     let s = d.display().to_string();
-    update(|o| set(o, "cwd", J::from(s.clone())));
+    update(workspace(), |o| set(o, "cwd", J::from(s.clone())));
     Ok(s)
 }
 pub fn record(cmd: &str, pid: u32) { push("history", format!("{} pid {pid}: {}", sys::iso(sys::now()), cmd.chars().take(300).collect::<String>())) }

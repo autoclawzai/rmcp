@@ -6,7 +6,7 @@ Linux, Android/Termux, or Windows — over a token-protected HTTP endpoint.
 
 - **Zero dependencies.** No crates, no runtime, no Node/Python on the target.
 - **Single binary.** ~550–760 KB on the current CI targets.
-- **50 tools** (plus those of any modules). Shell/PTY sessions, file read/write/edit, directory trees, search,
+- **59 tools** (plus those of any modules). Shell/PTY sessions, file read/write/edit, directory trees, search,
   whole-file streaming upload/download (any size), process control, hashing, URL fetch, server introspection.
 - **Public or private.** Works behind Tailscale Funnel, a Cloudflare named tunnel,
   a reverse proxy, or an SSH forward on a LAN/VPN.
@@ -59,7 +59,7 @@ curl -s "$BASE/health"                       # -> ok
 curl -s -X POST "$BASE/mcp/$TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools | length'
-# -> 50
+# -> 59
 ```
 
 ---
@@ -108,6 +108,36 @@ to `127.0.0.1:8765`.
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
+
+## Download
+
+Prebuilt binaries are on the [Releases page](https://github.com/autoclawzai/rmcp/releases).
+On Windows ARM take `rmcp-aarch64-pc-windows-msvc.exe` and rename it to `rmcp.exe`.
+
+## Connector URL
+
+```
+https://<machine>.<tailnet>.ts.net/mcp/<token>                 funnel, port 443 unused before
+https://<machine>.<tailnet>.ts.net/rmcp/mcp/<token>            funnel, 443 shared with another service
+https://<host>/mcp/<token>?agent=claude                        a named, resumable agent workspace
+```
+
+Claude connectors accept port 443 only, so funnel uses 443 and adds a path when the port is shared.
+
+## Autostart with admin rights (Windows)
+
+Open PowerShell with **Run as administrator**, then:
+
+```powershell
+.\rmcp.exe autostart on --boot --admin --tunnel funnel
+.\rmcp.exe autostart status
+.\rmcp.exe autostart off
+```
+
+`--boot` starts before anyone logs in; `--admin` runs the server elevated, so every agent has
+admin rights. Without `--admin` it runs as a normal user (`rmcp elevate` when needed).
+Add `--no-isolation` to share processes and cwd between agents, or toggle live with
+`rmcp isolation off|on`. Boot tasks have no desktop, so `screenshot` and `clipboard` do not work there.
 
 ## New in 0.3
 

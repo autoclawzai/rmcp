@@ -16,6 +16,7 @@ pub struct Cfg {
     pub pinggy: bool,
     pub funnel: bool,
     pub funnel_port: Option<u16>,
+    pub funnel_path: Option<String>,
     pub localhostrun: bool,
     pub cloudflared: Option<String>,
     pub cf_token: Option<String>,
@@ -300,8 +301,8 @@ fn tailscale(args: &[&str]) -> Result<String, String> {
 #[derive(PartialEq, Debug)]
 enum Port { Free, Ours { public: bool }, Taken(String) }
 
-/// Who owns this HTTPS port in `tailscale serve status --json`?
-fn port_state(json: &str, port: u16, local: u16) -> Port {
+/// Who owns `mount` on this HTTPS port in `tailscale serve status --json`?
+fn port_state(json: &str, port: u16, local: u16, mount: &str) -> Port {
     let Some(j) = J::parse(json.trim()) else { return Port::Taken("unreadable serve status".into()) };
     let mut all = vec![&j];
     if let Some(J::Obj(f)) = j.get("Foreground") { all.extend(f.iter().map(|(_, v)| v)) }
@@ -313,13 +314,49 @@ fn port_state(json: &str, port: u16, local: u16) -> Port {
         let Some(J::Obj(web)) = c.get("Web") else { return Port::Taken("a TCP forward".into()) };
         let Some((host, w)) = web.iter().find(|(h, _)| h.ends_with(&suffix)) else { return Port::Taken("a TCP forward".into()) };
         let Some(J::Obj(handlers)) = w.get("Handlers") else { return Port::Taken("an unknown handler".into()) };
-        let ours = handlers.len() == 1 && handlers[0].0 == "/" && handlers[0].1.str("Proxy") == Some(want.as_str());
-        if !ours {
-            return Port::Taken(handlers.iter().map(|(p, h)| format!("{p} -> {}", h.str("Proxy").unwrap_or("?"))).collect::<Vec<_>>().join(", "));
+        let public = c.get("AllowFunnel").map(|a| a.flag(host)).unwrap_or(false);
+        let others = handlers.iter().any(|(p, _)| p != mount);
+        match handlers.iter().find(|(p, _)| p == mount) {
+            Some((_, h)) if h.str("Proxy") == Some(want.as_str()) => state = Port::Ours { public },
+            Some((_, h)) => return Port::Taken(format!("{mount} -> {}", h.str("Proxy").unwrap_or("?"))),
+            None => {}
         }
-        state = Port::Ours { public: c.get("AllowFunnel").map(|a| a.flag(host)).unwrap_or(false) };
+        // turning funnel on would publish somebody else's tailnet-only service
+        if others && !public { return Port::Taken("a tailnet-only service (funnel would make it public)".into()) }
     }
     state
+}
+
+/// Which path to use on the port: "/" when the port is unused, otherwise a sub path next to what is there.
+fn pick_mount(json: &str, port: u16, local: u16, wanted: Option<&str>) -> Result<(String, bool), String> {
+    let used = J::parse(json.trim()).and_then(|j| j.get("TCP").and_then(|t| t.get(&port.to_string())).map(|_| ())).is_some();
+    let fallback = format!("/rmcp-{local}");
+    let list: Vec<&str> = match wanted { Some(w) => vec![w], None => vec!["/", "/rmcp", &fallback] };
+    let mut why = String::new();
+    // reuse an entry that is already ours
+    for m in &list { if let Port::Ours { public } = port_state(json, port, local, m) { return Ok((m.to_string(), public)) } }
+    for m in &list {
+        // "/" would shadow nothing only on an unused port
+        if wanted.is_none() && *m == "/" && used { continue }
+        match port_state(json, port, local, m) {
+            Port::Free => return Ok((m.to_string(), false)),
+            Port::Taken(by) => why = by,
+            Port::Ours { .. } => {}
+        }
+    }
+    Err(format!("port {port}: {why}; not touching it"))
+}
+
+fn off_args(json: &str, port: u16, mount: &str) -> Vec<String> {
+    let handlers = J::parse(json.trim()).and_then(|j| match j.get("Web") {
+        Some(J::Obj(w)) => w.iter().find(|(h, _)| h.ends_with(&format!(":{port}"))).and_then(|(_, v)| match v.get("Handlers") { Some(J::Obj(h)) => Some(h.len()), _ => None }),
+        _ => None,
+    }).unwrap_or(0);
+    let mut a = vec!["funnel".to_string(), format!("--https={port}")];
+    // without --set-path the whole port goes, so only do that when we are alone on it at "/"
+    if mount != "/" || handlers > 1 { a.push(format!("--set-path={mount}")) }
+    a.push("off".into());
+    a
 }
 
 fn funnel_url(port: u16) -> Result<String, String> {
@@ -329,39 +366,45 @@ fn funnel_url(port: u16) -> Result<String, String> {
     Ok(if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") })
 }
 
-fn holder(by: &str) -> String {
-    by.split("127.0.0.1:").nth(1).and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()).map(crate::net::describe).unwrap_or_default()
+fn saved() -> Option<(u16, u16, String)> {
+    let s = sys::read_trim("funnel.port")?;
+    let mut it = s.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next().unwrap_or("/").to_string()))
 }
 
-fn funnel_apply(port: u16, local: u16) -> Result<String, String> {
+fn funnel_apply(port: u16, local: u16, path: Option<&str>) -> Result<String, String> {
     let _g = FUNNEL.lock().unwrap_or_else(|e| e.into_inner());
     if STOPPING.load(Ordering::SeqCst) { return Err("stopping".into()) }
-    let state = port_state(&tailscale(&["serve", "status", "--json"])?, port, local);
-    if let Port::Taken(by) = &state {
-        return Err(format!("port {port} already serves {by}; not touching it.\n{}\n  to free the funnel port: tailscale funnel --https={port} off", holder(by)));
+    let json = tailscale(&["serve", "status", "--json"])?;
+    let (mount, live) = pick_mount(&json, port, local, path)?;
+    // remember it first, so `stop` can clean up even if we are killed right after
+    sys::write_private("funnel.port", &format!("{port} {local} {mount}"));
+    if !live {
+        let https = format!("--https={port}");
+        let target = format!("http://127.0.0.1:{local}");
+        let set = format!("--set-path={mount}");
+        let mut args = vec!["funnel", "--bg", &https];
+        if mount != "/" { args.push(&set) }
+        args.push(&target);
+        tailscale(&args)?;
     }
-    if state != (Port::Ours { public: true }) {
-        // remember it first, so `stop` can clean up even if we are killed right after
-        sys::write_private("funnel.port", &format!("{port} {local}"));
-        tailscale(&["funnel", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{local}")])?;
-    } else {
-        sys::write_private("funnel.port", &format!("{port} {local}"));
-    }
-    funnel_url(port)
+    let base = funnel_url(port)?;
+    Ok(if mount == "/" { base } else { format!("{base}{mount}") })
 }
 
 /// Remove our Funnel entry, and only ours.
 pub fn funnel_off() {
     let _g = FUNNEL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = sys::read_trim("funnel.port") else { return };
-    let mut it = s.split_whitespace().filter_map(|x| x.parse::<u16>().ok());
-    let (Some(port), Some(local)) = (it.next(), it.next()) else { return };
-    let res = tailscale(&["serve", "status", "--json"]).and_then(|j| match port_state(&j, port, local) {
-        Port::Ours { .. } => tailscale(&["funnel", &format!("--https={port}"), "off"]).map(|_| ()),
+    let Some((port, local, mount)) = saved() else { return };
+    let res = tailscale(&["serve", "status", "--json"]).and_then(|j| match port_state(&j, port, local, &mount) {
+        Port::Ours { .. } => {
+            let a = off_args(&j, port, &mount);
+            tailscale(&a.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
+        }
         _ => Ok(()),
     });
     match res {
-        Ok(()) => { let _ = std::fs::remove_file(sys::dir().join("funnel.port")); sys::log(&format!("funnel on port {port} removed")) }
+        Ok(()) => { let _ = std::fs::remove_file(sys::dir().join("funnel.port")); sys::log(&format!("funnel {port}{mount} removed")) }
         Err(x) => sys::log(&format!("funnel off failed: {x}")),
     }
 }
@@ -370,19 +413,13 @@ fn start_funnel(cfg: Cfg) {
     TUNS.lock().unwrap().push(Tun { name: "funnel", url: None, pid: 0, up_since: 0, restarts: 0 });
     std::thread::spawn(move || {
         let mut last_err = String::new();
-        let mut last_skip = String::new();
+        // a previous run may have left an entry that points at an old local port
+        if saved().map(|s| s.1 != cfg.port).unwrap_or(false) { funnel_off(); }
+        // 443 by default: Claude and many other clients accept no other port
+        let port = cfg.funnel_port.unwrap_or(443);
+        if port != 443 { sys::append("warnings", &format!("WARNING: funnel port {port}: Claude connectors only accept port 443")); }
         while !STOPPING.load(Ordering::SeqCst) {
-            let ports = match cfg.funnel_port { Some(p) => vec![p], None => vec![443, 8443, 10000] };
-            let mut result = Err(String::new());
-            let mut skipped = String::new();
-            for p in ports {
-                result = funnel_apply(p, cfg.port);
-                match &result {
-                    Err(e) if e.contains("already serves") => skipped.push_str(&format!("WARNING: funnel {e}\n")),
-                    _ => break,
-                }
-            }
-            if !skipped.is_empty() && skipped != last_skip { sys::log(skipped.trim_end()); sys::append("warnings", skipped.trim_end()); last_skip = skipped; }
+            let result = funnel_apply(port, cfg.port, cfg.funnel_path.as_deref());
             let wait = match result {
                 Ok(url) => {
                     last_err.clear();
@@ -411,11 +448,16 @@ mod tests {
     const S: &str = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"a.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},"AllowFunnel":{"a.ts.net:443":true}}"#;
     #[test]
     fn port_ownership() {
-        assert_eq!(port_state(S, 443, 8787), Port::Ours { public: true });
-        assert!(matches!(port_state(S, 443, 8765), Port::Taken(_)));
-        assert_eq!(port_state(S, 8443, 8765), Port::Free);
-        assert_eq!(port_state("{}", 443, 8765), Port::Free);
-        assert!(matches!(port_state("garbage", 443, 8765), Port::Taken(_)));
-        assert!(matches!(port_state(r#"{"TCP":{"443":{"TCPForward":"x"}}}"#, 443, 8765), Port::Taken(_)));
+        assert_eq!(port_state(S, 443, 8787, "/"), Port::Ours { public: true });
+        assert!(matches!(port_state(S, 443, 8765, "/"), Port::Taken(_)));
+        assert_eq!(port_state(S, 443, 8765, "/rmcp"), Port::Free);
+        assert_eq!(port_state(S, 8443, 8765, "/"), Port::Free);
+        assert!(matches!(port_state("garbage", 443, 8765, "/"), Port::Taken(_)));
+        assert!(matches!(port_state(r#"{"TCP":{"443":{"TCPForward":"x"}}}"#, 443, 8765, "/"), Port::Taken(_)));
+        assert_eq!(pick_mount(S, 443, 8765, None).unwrap(), ("/rmcp".into(), false));
+        assert_eq!(pick_mount("{}", 443, 8765, None).unwrap(), ("/".into(), false));
+        assert!(pick_mount(&S.replace("true}}", "false}}"), 443, 8765, None).is_err());
+        assert_eq!(off_args(S, 443, "/"), ["funnel", "--https=443", "off"]);
+        assert_eq!(off_args(S, 443, "/rmcp"), ["funnel", "--https=443", "--set-path=/rmcp", "off"]);
     }
 }

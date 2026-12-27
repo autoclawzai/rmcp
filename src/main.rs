@@ -2,6 +2,7 @@
 #![allow(clippy::all)]
 mod agents;
 mod autostart;
+mod extra;
 mod info;
 mod json;
 mod modules;
@@ -39,12 +40,15 @@ USAGE: rmcp <command> [options]
   module add <name> -- <command...> | add <name> --url U | list | remove <name> | examples
   doctor         check prerequisites, show fixes
   port <N>       who uses a port and how to stop it
+  isolation on|off   agent isolation, applies immediately
 OPTIONS (start/serve):
   --port N              local port (default 8765; next free one is used if taken)
   --tunnel LIST         none | funnel | cloudflare | pinggy, comma separated (default none)
                         funnel = Tailscale Funnel (stable HTTPS URL, only needs Tailscale)
                         cloudflare (downloaded if missing), localhostrun, pinggy (OS ssh)
   --funnel-port P       443 | 8443 | 10000 (default: first free; never overwrites)
+  --funnel-path /x      path on the funnel port (default /, or /rmcp if the port is shared)
+  --no-isolation        all agents see each other's processes, searches and cwd
   --cloudflared PATH    use this cloudflared binary
   --cf-token T          named Cloudflare tunnel (stable URL)
   --cf-url URL          public URL of that named tunnel
@@ -125,6 +129,10 @@ fn serve(a: &[String]) -> Result<(), String> {
     let funnel_port: Option<u16> = opt(a, "--funnel-port").map(|p| p.parse().map_err(|_| "bad --funnel-port")).transpose()?;
     if funnel_port.map(|p| ![443, 8443, 10000].contains(&p)).unwrap_or(false) { return Err("--funnel-port must be 443, 8443 or 10000".into()) }
     let has = |n: &str| which.iter().any(|w| w == n);
+    agents::set_shared(a.iter().any(|x| x == "--no-isolation"));
+    let funnel_path = opt(a, "--funnel-path").map(|p| format!("/{}", p.trim_matches('/')));
+    // Git Bash and friends rewrite a leading slash into a Windows path
+    if funnel_path.as_deref().map(|p| p.contains(':') || p.contains(' ')).unwrap_or(false) { return Err("bad --funnel-path".into()) }
     // a killed instance may have left its funnel entry behind
     if !has("funnel") { tunnel::funnel_off(); }
     tunnel::start(tunnel::Cfg {
@@ -133,6 +141,7 @@ fn serve(a: &[String]) -> Result<(), String> {
         pinggy: has("pinggy"),
         funnel: has("funnel"),
         funnel_port,
+        funnel_path,
         localhostrun: has("localhostrun"),
         cloudflared: opt(a, "--cloudflared"),
         cf_token: opt(a, "--cf-token").or_else(|| std::env::var("RMCP_CF_TOKEN").ok()),
@@ -259,10 +268,12 @@ fn print_urls() {
     let port = sys::read_trim("port").unwrap_or_else(|| "8765".into());
     let urls = sys::read_trim("urls").unwrap_or_default();
     for l in urls.lines() {
-        if let Some((n, u)) = l.split_once(' ') { println!("[{n}]\n  MCP URL:   {u}/mcp/{t}\n  dashboard: {u}/dash/{t}") }
+        if let Some((n, u)) = l.split_once(' ') { println!("[{n}]\n  MCP URL:   {u}/mcp/{t}\n  per agent: {u}/mcp/{t}?agent=NAME\n  dashboard: {u}/dash/{t}") }
     }
     if urls.is_empty() { println!("no public URL yet") }
-    println!("[local]\n  MCP URL:   http://127.0.0.1:{port}/mcp/{t}");
+    println!("[local]\n  MCP URL:   http://127.0.0.1:{port}/mcp/{t}\n  per agent: http://127.0.0.1:{port}/mcp/{t}?agent=NAME");
+    println!("Give each agent its own NAME (claude, codex, ...) for a separate, resumable workspace.{}",
+        if sys::config().str("isolation") == Some("off") { " Isolation is currently OFF." } else { "" });
 }
 
 fn follow(once: bool) {
@@ -347,6 +358,10 @@ fn main() {
         Some("elevate-stop") => { privs::stop_helper(); println!("elevation revoked"); Ok(()) }
         Some("module") => module_cmd(rest).map(|m| println!("{m}")),
         Some("doctor") => { println!("{}", info::doctor()); Ok(()) }
+        Some("isolation") => match rest.first().map(String::as_str) {
+            Some(v @ ("on" | "off")) => { sys::set_config("isolation", J::from(v)); println!("isolation {v}"); Ok(()) }
+            _ => { println!("isolation is {} (rmcp isolation on|off)", if agents::shared() { "off" } else { "on" }); Ok(()) }
+        },
         Some("port") => rest.first().and_then(|p| p.parse().ok()).ok_or("usage: rmcp port <N>".to_string()).map(|p| println!("{}", net::describe(p))),
         _ => { println!("{HELP}"); Ok(()) }
     };

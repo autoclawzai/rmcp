@@ -1,6 +1,6 @@
 // MCP tool definitions and implementations
 use crate::json::J;
-use crate::{agents, autostart, info, modules, net, obj, privs, proc, sshtun, sys, tunnel};
+use crate::{agents, autostart, extra, info, modules, net, obj, privs, proc, sshtun, sys, tunnel};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -61,6 +61,15 @@ const TOOLS: &[(&str, &str, &str)] = &[
     ("module_add", "Add an MCP server as a module: command (argv array) or url.", "name:s! command:a url:s"),
     ("module_remove", "Remove a module.", "name:s!"),
     ("autostart_status", "Whether rmcp starts on boot/login.", ""),
+    ("screenshot", "Capture the desktop as an image (needs a logged-in, unlocked session).", ""),
+    ("clipboard", "Read the clipboard, or set it when text is given.", "text:s"),
+    ("net_check", "DNS lookup and TCP connect test.", "host:s! port:n"),
+    ("http_request", "HTTP(S) request from this device (needs curl). headers: array of 'Name: value'.", "url:s! method:s headers:a body:s"),
+    ("wait_for", "Wait until a local port opens, a path exists, or a pid exits.", "port:n path:s pid:n timeout_ms:n"),
+    ("archive", "create|extract|list an archive with tar (zip too on Windows/macOS).", "action:s! archive:s! path:s"),
+    ("disk_usage", "Largest items directly inside a directory.", "path:s top:n"),
+    ("service_control", "list|status|start|stop|restart a system service.", "action:s! name:s"),
+    ("notify_user", "Show a message on the machine's screen.", "message:s!"),
 ];
 
 /// Own tools plus those of every configured module.
@@ -122,7 +131,7 @@ fn e(x: std::io::Error) -> String { x.to_string() }
 fn session(a: &J) -> Result<Arc<proc::Session>, String> {
     let pid = a.num("pid").ok_or("missing pid")? as u32;
     let s = proc::get(pid).ok_or_else(|| format!("no session with pid {pid}"))?;
-    if s.owner != agents::current() { return Err(format!("pid {pid} belongs to agent '{}'; call agent_resume with that name if it is yours", s.owner)) }
+    if !agents::may_access(&s.owner) { return Err(format!("pid {pid} belongs to agent '{}'; call agent_resume with that name if it is yours", s.owner)) }
     Ok(s)
 }
 fn report(s: &proc::Session, offset: i64, length: usize) -> Result<Vec<J>, String> {
@@ -166,7 +175,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             s.wait(2000, usize::MAX);
             text(format!("pid {} {}", s.pid, s.status()))
         }
-        "list_sessions" => text(proc::all().iter().filter(|s| s.owner == agents::current()).map(|s| format!("pid {} | {} | pty={} | since {} | {}", s.pid, s.status(), s.pty, sys::iso(s.started), s.cmd)).collect::<Vec<_>>().join("\n")),
+        "list_sessions" => text(proc::all().iter().filter(|s| agents::may_access(&s.owner)).map(|s| format!("pid {} | {} | pty={} | since {} | {}", s.pid, s.status(), s.pty, sys::iso(s.started), s.cmd)).collect::<Vec<_>>().join("\n")),
         "list_processes" => {
             let o = if cfg!(windows) { Command::new("tasklist").output() } else { Command::new("ps").args(["-A", "-o", "pid,ppid,user,rss,args"]).output() };
             let o = o.map_err(e)?;
@@ -256,7 +265,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
             text(format!("{} results, {}\n{body}", r.len(), if s.done.load(Ordering::SeqCst) { "done" } else { "searching" }))
         }
         "stop_search" => { search(need(a, "sessionId")?)?.stop.store(true, Ordering::SeqCst); text("stopped") }
-        "list_searches" => text(SEARCHES.lock().unwrap().iter().filter(|(_, s)| s.owner == agents::current()).map(|(k, s)| format!("{k}: {} results, done={}", s.results.lock().unwrap().len(), s.done.load(Ordering::SeqCst))).collect::<Vec<_>>().join("\n")),
+        "list_searches" => text(SEARCHES.lock().unwrap().iter().filter(|(_, s)| agents::may_access(&s.owner)).map(|(k, s)| format!("{k}: {} results, done={}", s.results.lock().unwrap().len(), s.done.load(Ordering::SeqCst))).collect::<Vec<_>>().join("\n")),
         "get_transfer_links" => {
             let p = path(a, "path")?.display().to_string();
             let q: String = p.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -349,6 +358,7 @@ fn run(name: &str, a: &J) -> Result<Vec<J>, String> {
         }
         "module_remove" => text(modules::remove(need(a, "name")?)?),
         "autostart_status" => text(autostart::status()),
+        n if extra::NAMES.contains(&n) => extra::call(n, a),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -422,7 +432,7 @@ fn remove(p: &Path) -> Result<(), String> {
 
 struct Search { owner: String, results: Mutex<Vec<String>>, stop: AtomicBool, done: AtomicBool }
 static SEARCHES: Mutex<BTreeMap<String, Arc<Search>>> = Mutex::new(BTreeMap::new());
-fn search(id: &str) -> Result<Arc<Search>, String> { SEARCHES.lock().unwrap().get(id).filter(|s| s.owner == agents::current()).cloned().ok_or_else(|| "no such search".into()) }
+fn search(id: &str) -> Result<Arc<Search>, String> { SEARCHES.lock().unwrap().get(id).filter(|s| agents::may_access(&s.owner)).cloned().ok_or_else(|| "no such search".into()) }
 
 fn glob(p: &[u8], s: &[u8]) -> bool {
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
