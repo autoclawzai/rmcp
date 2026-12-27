@@ -2,6 +2,7 @@ name: build
 on:
   push:
     tags: ['v*']
+    branches: ['funnel-and-streaming']
   workflow_dispatch:
 jobs:
   unix:
@@ -34,6 +35,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
+      - if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: cargo test --release --target ${{ matrix.target }}
       - run: copy target\${{ matrix.target }}\release\rmcp.exe rmcp-${{ matrix.target }}.exe
       - uses: actions/upload-artifact@v4
         with: { name: "rmcp-${{ matrix.target }}", path: "rmcp-${{ matrix.target }}.exe" }

@@ -161,7 +161,7 @@ uninstall: [docs/DEPLOY-WINDOWS-FUNNEL.md](docs/DEPLOY-WINDOWS-FUNNEL.md).
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Modules, request flow, data directory, concurrency, limits |
 | [docs/CLI.md](docs/CLI.md) | Every command, option, environment variable, autostart |
-| [docs/TOOLS.md](docs/TOOLS.md) | All 35 MCP tools: arguments, behavior, limits, examples |
+| [docs/TOOLS.md](docs/TOOLS.md) | All 33 MCP tools: arguments, behavior, limits, examples |
 | [docs/HTTP-API.md](docs/HTTP-API.md) | Auth, routes, JSON-RPC methods, error shapes, curl recipes |
 | [docs/CLIENTS.md](docs/CLIENTS.md) | Claude, opencode, Cursor, mcp-remote, raw HTTP |
 | [docs/DEPLOY-WINDOWS-FUNNEL.md](docs/DEPLOY-WINDOWS-FUNNEL.md) | Windows + Task Scheduler + Tailscale Funnel |
