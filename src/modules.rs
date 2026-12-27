@@ -23,6 +23,8 @@ A module runs as the same user as rmcp: add only servers you trust.";
 
 struct Stdio_ { child: Child, stdin: ChildStdin, rx: Receiver<String> }
 struct Module { spec: J, conn: Option<Stdio_>, session: String, next_id: u64, tools: Option<Vec<J>>, failed: Option<Instant> }
+/// last known tools, so tools/list never waits behind a long module call
+static SEEN: Mutex<BTreeMap<String, Vec<J>>> = Mutex::new(BTreeMap::new());
 static LIVE: Mutex<BTreeMap<String, Arc<Mutex<Module>>>> = Mutex::new(BTreeMap::new());
 
 pub fn config() -> Vec<(String, J)> {
@@ -108,7 +110,7 @@ impl Module {
         if let Some(url) = self.spec.str("url").map(String::from) {
             // HTTPS through the curl that ships with the OS; the URL goes through stdin so tokens stay out of the process list
             let mut c = Command::new("curl");
-            c.args(["-sS", "-i", "-m", &secs.to_string(), "-X", "POST", "-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream"]);
+            c.args(["-sS", "-i", "-H", "X-Rmcp-Hop: 1", "-m", &secs.to_string(), "-X", "POST", "-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream"]);
             if !self.session.is_empty() { c.arg("-H").arg(format!("Mcp-Session-Id: {}", self.session)); }
             let body = sys::dir().join(format!("mod-{}.tmp", &sys::new_token()[..12]));
             std::fs::write(&body, msg.dump()).map_err(|e| e.to_string())?;
@@ -146,11 +148,18 @@ fn module(name: &str, spec: &J) -> Arc<Mutex<Module>> {
     m
 }
 
+thread_local! { static NESTED: std::cell::Cell<bool> = std::cell::Cell::new(false); }
+pub fn set_nested(v: bool) { NESTED.with(|n| n.set(v)) }
+
 pub fn tools() -> Vec<J> {
     let mut all = Vec::new();
+    if NESTED.with(|n| n.get()) { return all }
     for (name, spec) in config() {
         let m = module(&name, &spec);
-        let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut m) = m.try_lock() else {
+            all.extend(SEEN.lock().unwrap().get(&name).cloned().unwrap_or_default().into_iter());
+            continue;
+        };
         if m.tools.is_none() {
             // a broken module must not stall every tools/list
             if m.failed.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) { continue }
@@ -160,11 +169,14 @@ pub fn tools() -> Vec<J> {
                 Err(e) => { sys::log(&format!("module {name}: {e}")); m.stop(); m.failed = Some(Instant::now()) }
             }
         }
+        let mut mine = Vec::new();
         for t in m.tools.iter().flatten() {
             let J::Obj(mut o) = t.clone() else { continue };
             for (k, v) in o.iter_mut() { if k == "name" { if let J::Str(s) = v { *s = format!("{name}__{s}") } } }
-            all.push(J::Obj(o));
+            mine.push(J::Obj(o));
         }
+        SEEN.lock().unwrap().insert(name.clone(), mine.clone());
+        all.extend(mine);
     }
     all
 }

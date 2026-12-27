@@ -146,6 +146,8 @@ fn connection(c: TcpStream) -> std::io::Result<()> {
         let file = req.query.split('&').find_map(|kv| kv.strip_prefix("path=")).map(|p| sys::expand(&unpct(p)));
         let agent = req.query.split('&').find_map(|kv| kv.strip_prefix("agent=")).map(unpct).or_else(|| req.h("x-agent").map(String::from));
         crate::agents::enter(agent.as_deref(), req.h("mcp-session-id"));
+        // a request coming from another rmcp's module loader must not expand modules again
+        crate::modules::set_nested(req.h("x-rmcp-hop").is_some());
         match (route, req.method.as_str()) {
             ("mcp", "POST") => {
                 let mut b = Vec::new();
